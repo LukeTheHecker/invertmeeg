@@ -8,6 +8,7 @@ from scipy.sparse.csgraph import laplacian
 
 from invert.util import build_source_adjacency
 
+from .._ssm import ssm_coordinates
 from ..base import BaseSolver, InverseOperator, SolverMeta
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ class SolverSignalSubspaceMatching(BaseSolver):
         """
         super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
         wf = self.prepare_whitened_forward(noise_cov)
+        self._ssm_whitened = wf.whitener_mode != "none"
         self.is_prepared = False
 
         self.diffusion_smoothing = (diffusion_smoothing,)
@@ -172,7 +174,6 @@ class SolverSignalSubspaceMatching(BaseSolver):
         n_time = Y.shape[1]
 
         leadfields = self.leadfields
-        len(self.leadfields)
 
         # Determine the number of sources
         if isinstance(n, str):
@@ -182,13 +183,12 @@ class SolverSignalSubspaceMatching(BaseSolver):
             n_comp = deepcopy(n)
         # print("n_comp: ", n_comp)
 
-        channel_types = self.forward["info"].get_channel_types()
-        for ch_type in set(channel_types):
-            selection = np.where(np.array(channel_types) == ch_type)[0]
-            C = Y[selection, :] @ Y[selection, :].T
-            scaler = np.sqrt(np.trace(C)) / C.shape[0]
-            # scaler = np.std(Y[selection, :])
-            Y[selection, :] /= scaler
+        Y, leadfields = ssm_coordinates(
+            Y,
+            leadfields,
+            self.forward["info"].get_channel_types(),
+            whitened=self._ssm_whitened,
+        )
 
         # SSM projection: Y @ inv(Y'Y + reg) @ Y' approximates the signal subspace projector.
         # Eigenvectors of the Gram matrix are scale-invariant; the reg term sets the effective rank.
@@ -246,7 +246,7 @@ class SolverSignalSubspaceMatching(BaseSolver):
         # Low-rank minimum norm solution
         source_covariance = np.identity(n_comp)
         L = np.stack(
-            [leadfields[order][:, dipole] for order, dipole in S_SSM_2], axis=1
+            [self.leadfields[order][:, dipole] for order, dipole in S_SSM_2], axis=1
         )
         gradients = np.stack(
             [self.gradients[order][dipole].toarray() for order, dipole in S_SSM_2],

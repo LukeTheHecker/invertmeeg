@@ -779,35 +779,26 @@ class TestFISTAMathCorrectness:
 
 
 # ---------------------------------------------------------------------------
-# Regression: LCMV orientation fix (C vs C_stats for B matrix)
+# Regression: LCMV free-orientation collapse
 # ---------------------------------------------------------------------------
 
 
 class TestLCMVOrientationFix:
-    """Regression test for lcmv.py max-power orientation selection.
+    """Check that the public free-orientation path yields distinct scalar filters."""
 
-    The fix (2026-02-15) changed B = L^T C_inv C C_inv L to use the
-    unregularized data covariance C (not the regularized C_stats) for the
-    B matrix in the generalized eigenvalue problem q = argmax (q^T B q)/(q^T A q).
-
-    When C_stats ≈ C (light regularization), using C_stats makes A ≈ B,
-    collapsing the eigenvalue problem to identity (degenerate orientation).
-    """
-
-    def test_orientation_uses_unregularized_cov(
+    def test_free_orientation_filters_are_distinct(
         self, forward_model_free_surface, simulated_evoked_free_surface
     ):
-        """With light regularization, the selected orientation should NOT be
-        degenerate (i.e., not simply [1,0,0] or similar axis-aligned default)."""
+        """Check filter diversity on an anatomical forward with light loading."""
         from copy import deepcopy
 
         from invert.solvers.beamformers.lcmv import SolverLCMV
 
-        solver = SolverLCMV(free_orientation_collapse="optimal")
+        solver = SolverLCMV(orientation="free", free_orientation_collapse="optimal")
         solver.make_inverse_operator(
             deepcopy(forward_model_free_surface),
             simulated_evoked_free_surface,
-            alpha=0.01,  # light regularization -> C_stats ≈ C
+            alpha=0.01,
             weight_norm=False,
         )
 
@@ -822,10 +813,8 @@ class TestLCMVOrientationFix:
             f"Expected scalar output ({n_src} rows), got {K.shape[0]}"
         )
 
-        # If the fix is reverted (A ≈ B), all orientations degenerate to the
-        # eigenvector of a near-identity matrix, typically [1/sqrt(3), ...].
-        # With the correct fix, orientations should vary across the cortex.
-        # We verify that not all rows of K point in the same direction.
+        # Exact generalized eigenvectors are checked on a controlled gain
+        # and covariance in test_bg_rap_math.py.
         K_normed = K / (np.linalg.norm(K, axis=1, keepdims=True) + 1e-30)
         # Pairwise cosine similarities of a random subset
         rng = np.random.RandomState(0)
@@ -837,7 +826,7 @@ class TestLCMVOrientationFix:
         mean_cos = float(np.mean(np.abs(off_diag)))
         assert mean_cos < 0.99, (
             f"Orientations appear degenerate (mean |cos|={mean_cos:.4f}). "
-            "This suggests the B matrix may be using C_stats instead of C."
+            "Expected distinct spatial filters across locations."
         )
 
 

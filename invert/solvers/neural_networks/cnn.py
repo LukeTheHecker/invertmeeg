@@ -17,15 +17,16 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 
 from ...simulate import SimulationGenerator
 from ..base import BaseSolver, SolverMeta
+from .utils import normalize_sensor_data
 
 logger = logging.getLogger(__name__)
 
 _META = SolverMeta(
     acronym="CNN",
-    full_name="Convolutional Neural Network",
+    full_name="Bidirectional LSTM with dense encoder (legacy CNN)",
     category="Neural Networks",
     description=(
-        "Supervised CNN that maps sensor time series to source activity using "
+        "A dense encoder and bidirectional LSTM map sensor time series to source activity using "
         "simulated training data."
     ),
     references=["Lukas Hecker 2025, unpublished"],
@@ -35,11 +36,17 @@ _META = SolverMeta(
 if _TORCH_IMPORT_ERROR is not None:  # pragma: no cover
 
     class SolverCNN(BaseSolver):
-        """Convolutional Neural Network solver (requires PyTorch)."""
+        """Legacy CNN solver using a dense encoder and bidirectional LSTM.
+
+        Training and inference share the fitted sensor transform and scaling.
+        Set legacy_preprocessing=True to reproduce raw training for square
+        transforms and the historical data-only centering in the final fit.
+        """
 
         meta = _META
 
-        def __init__(self, name="CNN", **kwargs):
+        def __init__(self, name="CNN", *, legacy_preprocessing=False, **kwargs):
+            self.legacy_preprocessing = legacy_preprocessing
             self.name = name
             super().__init__(**kwargs)
 
@@ -94,11 +101,17 @@ else:
             return self.out_activation(self.out(features))
 
     class SolverCNN(BaseSolver):  # type: ignore[no-redef]
-        """Class for the Convolutional Neural Network (CNN) for EEG inverse solutions."""
+        """Legacy CNN solver using a dense encoder and bidirectional LSTM.
+
+        Training and inference share the fitted sensor transform and scaling.
+        Set legacy_preprocessing=True to reproduce raw training for square
+        transforms and the historical data-only centering in the final fit.
+        """
 
         meta = _META
 
-        def __init__(self, name="CNN", **kwargs):
+        def __init__(self, name="CNN", *, legacy_preprocessing=False, **kwargs):
+            self.legacy_preprocessing = legacy_preprocessing
             self.name = name
             self.model = None
             self.optimizer = None
@@ -231,13 +244,9 @@ else:
                 The source esimate.
 
             """
-            y = deepcopy(data)
-            y -= y.mean(axis=0)
+            y = normalize_sensor_data(data, center=True)
             n_channels, n_times = y.shape
 
-            # Scaling
-            y /= np.linalg.norm(y, axis=0)
-            y /= np.max(abs(y))
             # Reshape for keras model
             y = y.T[np.newaxis, :, :, np.newaxis]
 
@@ -254,6 +263,8 @@ else:
                     .cpu()
                     .numpy()[0]
                 )
+            if gammas.max() <= 0:
+                return np.zeros((len(gammas), n_times))
             gammas /= gammas.max()
 
             # Select dipole indices
@@ -261,14 +272,18 @@ else:
             dipole_idc = np.where(gammas != 0)[0]
             logger.info("Active dipoles: %d", len(dipole_idc))
 
-            # 1) Calculate weighted minimum norm solution at active dipoles
+            # Centering is a network feature. Fit amplitudes using the measured
+            # data and leadfield in their common transformed sensor basis.
             n_dipoles = len(gammas)
             y = deepcopy(data)
-            y -= y.mean(axis=0)
+            if self.legacy_preprocessing and y.shape[0] > 1:
+                y -= y.mean(axis=0)
             x_hat = np.zeros((n_dipoles, n_times))
             L = self.leadfield[:, dipole_idc]
             W = np.diag(np.linalg.norm(L, axis=0))
-            x_hat[dipole_idc, :] = np.linalg.inv(L.T @ L + W.T @ W) @ L.T @ y
+            x_hat[dipole_idc, :] = np.linalg.lstsq(
+                L.T @ L + W.T @ W, L.T @ y, rcond=None
+            )[0]
 
             return x_hat
 
@@ -365,14 +380,14 @@ else:
             # Wrap the generator to transpose and return (x, y) in the right format for LSTM
             def wrapped_generator():
                 for x, y, _info in sim_gen.generate():
-                    # Match apply_model() preprocessing (CAR + per-time norm + per-sample max abs)
-                    x = x - x.mean(axis=1, keepdims=True)
-                    norms = np.linalg.norm(x, axis=1, keepdims=True)
-                    norms = np.where(norms == 0, 1.0, norms)
-                    x = x / norms
-                    max_abs = np.abs(x).max(axis=(1, 2), keepdims=True)
-                    max_abs = np.where(max_abs == 0, 1.0, max_abs)
-                    x = (x / max_abs).astype(np.float32, copy=False)
+                    transform = self._sensor_transform
+                    if (
+                        not self.legacy_preprocessing
+                        or transform.shape[0] != transform.shape[1]
+                    ):
+                        x = transform @ x
+                    x = normalize_sensor_data(x, center=True)
+                    x = x.astype(np.float32, copy=False)
 
                     # (batch, channels, time) -> (batch, time, channels)
                     x = np.swapaxes(x, 1, 2)

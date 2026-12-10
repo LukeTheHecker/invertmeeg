@@ -1,5 +1,7 @@
 # Leaderboard
 
+> The published rankings predate the 1.5 solver corrections. See the [numerical changes](numerical-methods.md) before comparing these scores with new runs.
+
 The default run compares development solvers on the same simulated EEG recordings across six scenarios. Each solver uses its public API and the noise covariance for that recording. Distances are displayed in millimetres when the artifact records its units.
 
 Global rank averages four equally weighted metric ranks across scenarios. The four metrics are mean localization error, earth mover’s distance, average precision with tied predictions grouped, and unsigned waveform correlation at active vertices. A rank requires valid scores for every contributing case. Spatial dispersion and two-hop waveform correlation are available as diagnostics. The mixed cortical activity scenario scores recovery of the patches within diffuse background activity.

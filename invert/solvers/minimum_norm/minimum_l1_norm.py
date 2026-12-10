@@ -202,7 +202,7 @@ class SolverMinimumL1Norm(BaseSolver):
         Y = y_mat.copy()
         if center_data:
             Y -= Y.mean(axis=0, keepdims=True)
-        if np.allclose(Y, 0):
+        if not np.any(Y):
             return np.zeros((A.shape[1], Y.shape[1]), dtype=float)
 
         # Compute step size from Lipschitz constant
@@ -242,7 +242,7 @@ class SolverMinimumL1Norm(BaseSolver):
             if np.linalg.norm(z) == 0 or np.isnan(z).any():
                 break
             # Check stopping criteria
-            denom = max(np.linalg.norm(x_prev), 1e-12)
+            denom = max(np.linalg.norm(x_prev), np.finfo(float).tiny)
             if np.linalg.norm(x - x_prev) / denom < tol:
                 break
 

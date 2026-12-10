@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.0 — Inverse solver corrections
+
+- Separate Source-MAP and Gamma-MAP updates and reconstruct patch estimates
+  in the fitted basis. Standard Source-MAP defaults to p=1, patch to p=0.5.
+- Correct Champagne noise learning, LowSNR, posterior scaling and sensor
+  transforms across Bayesian, subspace and hybrid solvers.
+- Correct free-orientation filters, sparse shrinkage and MUSIC fallback.
+  Expose reference HOCMV and weighted squared-Laplacian LORETA as options.
+- Align neural training and inference. Refit operators and retrain affected
+  networks. Some localization and waveform scores decrease substantially.
+  See the [migration guide](docs/numerical-methods.md) before comparing runs.
+
 ## 1.3.0 — Mixed-norm solvers and numerical corrections
 
 - Add irMxNE (`irmxne`) for reweighted sparse estimation and TF-MxNE

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from copy import deepcopy
+import warnings
+from copy import copy, deepcopy
 
 import mne
 import numpy as np
@@ -33,6 +34,22 @@ from .torch_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _feature_space_gcv(solver, data, leadfield, operators):
+    """Score operators built for already transformed sensor data."""
+    view = copy(solver)
+    # These operators depend on this recording and accept feature-space data.
+    # Keeping them on the fitted solver would invalidate its next raw input.
+    view.inverse_operators = [InverseOperator(op, solver.name) for op in operators]
+    view.leadfield = leadfield
+    view._leadfield_orig = None
+    transform = solver._sensor_transform
+    # Retain SSP rank without applying whitening a second time.
+    view._sensor_transform = None
+    if transform is not None and np.linalg.matrix_rank(transform) < transform.shape[0]:
+        view._sensor_transform = transform @ np.linalg.pinv(transform)
+    return view.regularise_gcv(data)[0]
 
 
 class _CovCNNNet(nn.Module):
@@ -169,11 +186,9 @@ class SolverCovCNN(BaseSolver):
         patience : int
             Early stopping patience. Default 100.
         cov_type : str
-            The type of covariance matrix to compute.
-            "basic" -> Y @ Y.T
-            "SSM" -> Signal Subspace Matching covariance
-            "riemann" -> Riemannian covariance
-            Default "basic".
+            With "basic", use_shrinkage=True selects OAS. Other choices are
+            "log", "SSM", "riemann" (identity tangent reference) or
+            "recipsiicos" (power-subspace projection).
         alpha : float
             The regularization parameter. Default "auto".
 
@@ -187,7 +202,6 @@ class SolverCovCNN(BaseSolver):
 
         if n_filters == "auto":
             n_filters = n_channels
-        self.forward = forward
 
         # Store simulation config
         self.simulation_config = simulation_config
@@ -216,7 +230,15 @@ class SolverCovCNN(BaseSolver):
         self.add_forward_error = self.simulation_config.add_forward_error
         self.forward_error = self.simulation_config.forward_error
         self.inter_source_correlation = self.simulation_config.inter_source_correlation
+        self.Uk = None  # The power subspace depends on the fitted leadfield.
         self.cov_type = cov_type
+        if self.use_shrinkage and cov_type != "basic":
+            warnings.warn(
+                f"Using cov_type={cov_type!r}. Shrinkage applies only to basic. "
+                "Select basic for the previous OAS behavior.",
+                UserWarning,
+                stacklevel=2,
+            )
         self.correlation_mode = self.simulation_config.correlation_mode
         self.noise_color_coeff = self.simulation_config.noise_color_coeff
         # Inference
@@ -267,6 +289,10 @@ class SolverCovCNN(BaseSolver):
         C : numpy.ndarray
             The covariance matrix.
         """
+        if self.cov_type not in {"basic", "log", "recipsiicos", "riemann", "SSM"}:
+            raise ValueError(f"Unknown covariance type {self.cov_type!r}")
+        if self.use_shrinkage and self.cov_type == "basic":
+            return self._shrinkage_covariance(Y)
         if self.cov_type == "basic":
             C = Y @ Y.T
         elif self.cov_type == "log":
@@ -281,13 +307,6 @@ class SolverCovCNN(BaseSolver):
             YY = M_Y + 0.001 * (50 / n_time) * np.trace(M_Y) * np.eye(n_time)
             P_Y = (Y @ np.linalg.inv(YY)) @ Y.T
             C = P_Y.T @ P_Y
-            # print("yes its new")
-        else:
-            msg = f"Covariance type '{self.cov_type}' not recognized. Use 'basic', 'SSM' or 'riemann' or provide a custom covariance matrix."
-            raise ValueError(msg)
-
-        if self.use_shrinkage:
-            C = self._shrinkage_covariance(Y)
 
         return C
 
@@ -363,7 +382,7 @@ class SolverCovCNN(BaseSolver):
             k = self._svd_rank_from_energy(s, pwr_energy)
             self.Uk = U[:, :k]  # (m^2, k)
 
-        v = np.kron(Y, Y)  # (m^2,)
+        v = ((Y @ Y.T) / Y.shape[1]).reshape(-1)
         v_tilde = self.Uk @ (self.Uk.T @ v)  # project
         Ct = np.reshape(v_tilde, (m, m))  # (m, m)
 
@@ -410,28 +429,12 @@ class SolverCovCNN(BaseSolver):
         Z : ndarray of shape (n_channels, n_channels)
             Tangent-space (Riemannian) covariance matrix.
         """
-        # 1) Empirical covariance
+        X = X - X.mean(axis=1, keepdims=True)
         C = (X @ X.T) / X.shape[1]
         C = 0.5 * (C + C.T)  # enforce symmetry
 
-        # 2) Reference covariance (for simplicity use C itself here)
-        C0 = C.copy()
-
-        # 3) Compute inverse sqrt and sqrt of C0
-        eigvals, eigvecs = np.linalg.eigh(C0)
-        eigvals = np.clip(eigvals, eps, None)
-        C0_sqrt = (eigvecs * np.sqrt(eigvals)) @ eigvecs.T
-        C0_invsqrt = (eigvecs * (1.0 / np.sqrt(eigvals))) @ eigvecs.T
-
-        # 4) Log map: Z = C0^{1/2} log( C0^{-1/2} C C0^{-1/2} ) C0^{1/2}
-        A = C0_invsqrt @ C @ C0_invsqrt
-        vals, vecs = np.linalg.eigh(0.5 * (A + A.T))
-        vals = np.clip(vals, eps, None)
-        logA = (vecs * np.log(vals)) @ vecs.T
-        Z = C0_sqrt @ logA @ C0_sqrt
-        Z = 0.5 * (Z + Z.T)
-
-        return Z
+        # A common identity reference keeps all samples in one tangent space.
+        return self.compute_log_cov(C, eps=eps)
 
     def apply_model(self, data: np.ndarray, prior=None) -> np.ndarray:
         """Compute the inverse solution of the M/EEG data.
@@ -449,7 +452,7 @@ class SolverCovCNN(BaseSolver):
 
         """
         if self.parcellator is not None:
-            leadfield = self.parcellator.forward_parcellated["sol"]["data"]
+            leadfield = self.leadfield @ self.parcellator.B
         else:
             leadfield = self.leadfield
 
@@ -461,8 +464,9 @@ class SolverCovCNN(BaseSolver):
         # Compute Data Covariance Matrix
         C = self.compute_covariance(y)
         # Scale
-        C /= abs(C).max()
-        # C /= y.shape[1]
+        scale = np.abs(C).max()
+        if scale > 0:
+            C /= scale
 
         # Add empty batch and (color-) channel dimension
         C = C[np.newaxis, np.newaxis, :, :].astype(np.float32, copy=False)
@@ -514,20 +518,9 @@ class SolverCovCNN(BaseSolver):
             )
             inverse_operators.append(inverse_operator)
 
-        self.inverse_operators = [
-            InverseOperator(inverse_operator, self.name)
-            for inverse_operator in inverse_operators
-        ]
-
+        x_hat = _feature_space_gcv(self, y, leadfield, inverse_operators)
         if self.parcellator is not None:
-            leadfield_parcellated = self.parcellator.forward_parcellated["sol"]["data"]
-            leadfield_original = self.leadfield
-            self.leadfield = leadfield_parcellated
-            x_hat, _ = self.regularise_gcv(y)
-            self.leadfield = leadfield_original
             return self.parcellator.decompress_data(x_hat)
-        else:
-            x_hat, _ = self.regularise_gcv(y)
 
         return x_hat
 
@@ -654,7 +647,7 @@ class SolverCovCNN(BaseSolver):
             leadfield = self.leadfield
             n_channels, n_dipoles = leadfield.shape
         else:
-            leadfield = self.parcellator.forward_parcellated["sol"]["data"]
+            leadfield = self.leadfield @ self.parcellator.B
             n_channels, n_dipoles = leadfield.shape
 
         self.device = get_torch_device()
@@ -687,6 +680,8 @@ class SolverCovCNN(BaseSolver):
         # Wrap the generator to compute covariance and return (x_cov, y_mask)
         def wrapped_generator():
             for x, y, _info in sim_gen.generate():
+                x = self._sensor_transform @ x
+                x = x - x.mean(axis=2, keepdims=True)
                 x_cov = np.stack([self.compute_covariance(xx) for xx in x], axis=0)
                 max_abs = np.abs(x_cov).max(axis=(1, 2), keepdims=True)
                 max_abs = np.where(max_abs == 0, 1.0, max_abs)

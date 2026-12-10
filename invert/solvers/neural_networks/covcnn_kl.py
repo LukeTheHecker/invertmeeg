@@ -19,8 +19,8 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 from sklearn.covariance import OAS
 
 from ...simulate import SimulationGenerator
-from ..base import BaseSolver, InverseOperator, SolverMeta
-from .covcnn import _CovCNNNet
+from ..base import BaseSolver, SolverMeta
+from .covcnn import _CovCNNNet, _feature_space_gcv
 from .torch_utils import count_trainable_parameters, get_torch_device
 
 logger = logging.getLogger(__name__)
@@ -83,7 +83,6 @@ class SolverCovCNNKL(BaseSolver):
     ):
         super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
         self.prepare_whitened_forward(noise_cov)
-        self.forward = forward
         self.simulation_config = simulation_config
 
         self.n_dense_units = int(n_dense_units)
@@ -134,6 +133,8 @@ class SolverCovCNNKL(BaseSolver):
 
         def wrapped_generator():
             for x, y, _info in sim_gen.generate():
+                x = self._sensor_transform @ x
+                x = x - x.mean(axis=2, keepdims=True)
                 x_cov = np.stack([self.compute_covariance(xx) for xx in x], axis=0)
                 max_abs = np.abs(x_cov).max(axis=(1, 2), keepdims=True)
                 max_abs = np.where(max_abs == 0, 1.0, max_abs)
@@ -303,6 +304,4 @@ class SolverCovCNNKL(BaseSolver):
             W = source_covariance @ self.leadfield.T @ inv
             inverse_ops.append(W)
 
-        self.inverse_operators = [InverseOperator(op, self.name) for op in inverse_ops]
-        x_hat, _ = self.regularise_gcv(y)
-        return x_hat
+        return _feature_space_gcv(self, y, self.leadfield, inverse_ops)

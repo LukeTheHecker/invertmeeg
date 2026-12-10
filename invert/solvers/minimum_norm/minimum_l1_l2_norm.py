@@ -124,9 +124,9 @@ class SolverMinimumL1L2Norm(BaseSolver):
 
     @staticmethod
     def _group_soft_threshold(X, threshold):
-        """Row-wise proximal operator for the L21 norm."""
+        """Exact row-wise proximal map of the L21 penalty, including zero rows."""
         row_norms = np.linalg.norm(X, axis=1, keepdims=True)
-        row_norms = np.maximum(row_norms, 1e-12)
+        row_norms = np.where(row_norms > 0, row_norms, 1.0)
         scale = np.maximum(1.0 - threshold / row_norms, 0.0)
         return X * scale
 
@@ -175,7 +175,7 @@ class SolverMinimumL1L2Norm(BaseSolver):
         Y = y_mat.copy()
         if center_data:
             Y -= Y.mean(axis=0, keepdims=True)
-        if np.allclose(Y, 0):
+        if not np.any(Y):
             return np.zeros((A.shape[1], Y.shape[1]), dtype=float)
 
         if alpha != "auto":
@@ -202,9 +202,9 @@ class SolverMinimumL1L2Norm(BaseSolver):
             x_new = self._group_soft_threshold(v, lambda_eff / L)
             t_new = (1 + np.sqrt(1 + 4 * t**2)) / 2
             z_new = x_new + (t - 1) / t_new * (x_new - x)
-            denom = max(np.linalg.norm(x), 1e-12)
+            denom = max(np.linalg.norm(x), np.finfo(float).tiny)
             if np.linalg.norm(x_new - x) / denom < tol:
-                break
+                return x_new
             x = x_new
             t = t_new
             z = z_new

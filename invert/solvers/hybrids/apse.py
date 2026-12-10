@@ -16,6 +16,12 @@ class SolverAPSE(BaseSolver):
     that combines the strengths of beamformers, subspace methods, and sparse
     Bayesian approaches for patch-sized source reconstruction.
 
+    APSE is an unpublished hybrid. The references describe ingredients.
+    After selecting patches, it fits independent source variances and a
+    shared isotropic sensor variance with damped Gaussian moment updates.
+    Alpha fixes the minimum additive model variance. Spatial smoothing
+    after the fit is a separate heuristic.
+
     This solver:
     1. Uses subspace decomposition to estimate the number of active sources
     2. Applies LCMV-like beamforming with patch constraints
@@ -39,7 +45,8 @@ class SolverAPSE(BaseSolver):
         description=(
             "Hybrid patch-based inverse solver combining subspace source-number estimation, "
             "beamforming-style spatial filtering, and sparse Bayesian updates to estimate "
-            "patch-sized cortical activity."
+            "patch-sized cortical activity. Damped Gaussian updates include posterior "
+            "uncertainty when estimating residual noise above a fixed variance floor."
         ),
         references=[
             "Lukas Hecker 2025, unpublished",
@@ -88,7 +95,7 @@ class SolverAPSE(BaseSolver):
         mne_obj : [mne.Evoked, mne.Epochs, mne.io.Raw]
             The MNE data object
         alpha : float or 'auto'
-            The regularization parameter
+            Fixed additive sensor noise variance after scaling by the data covariance.
         max_iter : int
             Maximum number of iterations for the Bayesian updates
         convergence_tol : float
@@ -120,7 +127,8 @@ class SolverAPSE(BaseSolver):
         self.get_alphas(reference=data_cov)
 
         # Normalize leadfield columns
-        leadfield_norm = leadfield / np.linalg.norm(leadfield, axis=0)
+        norms = np.linalg.norm(leadfield, axis=0)
+        leadfield_norm = leadfield / np.where(norms > 0, norms, 1.0)
 
         # Step 1: Estimate number of sources using subspace decomposition
         n_sources = self._estimate_n_sources(data, leadfield_norm)
@@ -373,29 +381,23 @@ class SolverAPSE(BaseSolver):
         n_chans, n_dipoles = leadfield.shape
         n_time = data.shape[1]
 
-        # Initialize patch leadfields
-        patch_leadfields = []
-        patch_indices = []
-
-        for patch in patches:
-            if len(patch) > 0:
-                patch_leadfield = leadfield[:, patch]
-                patch_leadfields.append(patch_leadfield)
-                patch_indices.extend(patch.tolist())
-
-        # Construct combined patch leadfield
-        L_patch = (
-            np.hstack(patch_leadfields) if patch_leadfields else np.zeros((n_chans, 1))
+        # Overlapping patches share one source coefficient per cortical vertex.
+        # Duplicating columns and overwriting a repeated row loses posterior mass.
+        patch_indices = (
+            np.unique(np.concatenate(patches)).astype(int)
+            if patches
+            else np.array([], dtype=int)
         )
-        n_patch_sources = L_patch.shape[1]
+        if not len(patch_indices):
+            return np.zeros((n_dipoles, n_chans))
+        L_patch = leadfield[:, patch_indices]
+        n_patch_sources = len(patch_indices)
 
-        # Initialize hyperparameters with better noise estimation
         gamma = np.ones(n_patch_sources)
-        # Improved noise variance estimation based on residual after simple beamforming
+        # Initialize sensor noise from the lower covariance spectrum.
         C = data @ data.T / n_time
         signal_subspace = min(10, n_chans // 2)  # Estimate signal subspace size
-        eigenvals = np.linalg.eigvals(C)
-        eigenvals = np.sort(eigenvals)[::-1]  # Sort descending
+        eigenvals = np.linalg.eigvalsh(C)[::-1]
         # Noise variance from smallest eigenvalues
         noise_var = (
             np.mean(eigenvals[signal_subspace:])
@@ -403,45 +405,24 @@ class SolverAPSE(BaseSolver):
             else eigenvals[-1] * 0.1
         )
 
-        # Iterative sparse Bayesian learning
+        noise_var = max(float(noise_var), 1e-6)
         for iteration in range(max_iter):
-            gamma_old = gamma.copy()
-
-            # E-step: Sigma_y = L @ diag(gamma) @ L.T + noise_var * I
-            Sigma_y = (L_patch * gamma) @ L_patch.T + noise_var * np.eye(n_chans)
-
-            try:
-                Sigma_y_inv = np.linalg.inv(Sigma_y + alpha * np.eye(n_chans))
-            except np.linalg.LinAlgError:
-                # Add more regularization if singular
-                Sigma_y_inv = np.linalg.inv(Sigma_y + (alpha + 0.1) * np.eye(n_chans))
-
-            # Posterior mean: Gamma @ L_patch.T @ Sigma_y_inv @ data
-            # = diag(gamma) @ L_patch.T @ Sigma_y_inv @ data
-            SiL = Sigma_y_inv @ L_patch  # (m, d_patch)
-            mu_post = gamma[:, None] * (SiL.T @ data)  # (d_patch, t)
-
-            # Posterior variance diagonal: gamma - gamma^2 * diag(L.T @ Sinv @ L)
-            z_diag = np.sum(L_patch * SiL, axis=0)  # (d_patch,)
-            sigma_post_diag = gamma - gamma**2 * z_diag
-
-            # M-step: vectorized hyperparameter update
-            # data_term[j] = ||mu_post[j,:]||^2 / n_time + Sigma_post[j,j]
-            data_term = np.sum(mu_post**2, axis=1) / n_time + sigma_post_diag
-            data_term = np.real(data_term)
-            gamma = (1 - self.sparsity_param) * data_term + self.sparsity_param * gamma
-
-            # Update noise variance with regularization to prevent over-fitting
-            residual = data - L_patch @ mu_post
-            residual_var = np.trace(residual @ residual.T) / (n_chans * n_time)
-            # Blend with previous estimate for stability
-            noise_var = 0.8 * noise_var + 0.2 * residual_var
-            # Ensure minimum noise level
-            noise_var = max(noise_var, 1e-6)
-
-            # Check convergence
+            gamma_old, noise_old = gamma, noise_var
+            gamma_target, noise_target = self._posterior_moments(
+                data, L_patch, gamma_old, noise_old + alpha
+            )
+            gamma = (
+                self.sparsity_param * gamma_old
+                + (1 - self.sparsity_param) * gamma_target
+            )
+            # The fixed alpha is already part of the total model variance.
+            learned_target = max(noise_target - alpha, 1e-6)
+            noise_var = 0.8 * noise_old + 0.2 * learned_target
+            source_change = np.linalg.norm(gamma - gamma_old) / max(
+                np.linalg.norm(gamma_old), np.finfo(float).tiny
+            )
             if (
-                np.linalg.norm(gamma - gamma_old) / np.linalg.norm(gamma_old)
+                max(source_change, abs(noise_var - noise_old) / noise_old)
                 < convergence_tol
             ):
                 if verbose > 0:
@@ -457,8 +438,7 @@ class SolverAPSE(BaseSolver):
 
         # Map back to full source space with continuous spatial interpolation
         W = np.zeros((n_dipoles, n_chans))
-        if len(patch_indices) > 0:
-            W[patch_indices, :] = W_patch
+        W[patch_indices, :] = W_patch
 
         # Apply continuous spatial smoothing instead of discrete patch smoothing
         W_smooth = self._apply_continuous_spatial_smoothing(
@@ -466,6 +446,21 @@ class SolverAPSE(BaseSolver):
         )
 
         return W_smooth
+
+    @staticmethod
+    def _posterior_moments(data, leadfield, gamma, variance):
+        """Gaussian conditional second moments for source and total noise updates."""
+        signal = (leadfield * gamma) @ leadfield.T
+        covariance = signal + variance * np.eye(len(signal))
+        gain = gamma[:, None] * np.linalg.solve(covariance, leadfield).T
+        mean = gain @ data
+        leverage = np.sum(gain * leadfield.T, axis=1)
+        diagonal = np.maximum(gamma * (1.0 - leverage), 0.0)
+        source = np.mean(mean**2, axis=1) + diagonal
+        residual = data - leadfield @ mean
+        # tr(L Cov(x|y) L.T) = variance * tr(L gain), including all cross terms.
+        noise = np.mean(residual**2) + variance * leverage.sum() / len(signal)
+        return source, float(noise)
 
     def _smooth_within_patches(self, W, patches):
         """
@@ -535,6 +530,8 @@ class SolverAPSE(BaseSolver):
             distances = cdist(centroid_pos.reshape(1, -1), pos).flatten()
             max_patch_dist = np.max(distances[patch]) if len(patch) > 0 else 1.0
             smooth_radius = max_patch_dist * 2.0
+            if smooth_radius == 0:
+                continue
 
             # Gaussian-like smoothing kernel, only for outside vertices
             spatial_weights = np.exp(-((distances / smooth_radius) ** 2))

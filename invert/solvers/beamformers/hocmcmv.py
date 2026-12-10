@@ -1,3 +1,4 @@
+import warnings
 from copy import deepcopy
 
 import mne
@@ -10,7 +11,15 @@ from .utils import build_covariance_candidates
 
 class SolverHOCMCMV(BaseBeamformer):
     """Class for the Higher-Order Covariance Multiple Constrained Minimum Variance (HOCMCMV)
-        Beamformer inverse solution [1].
+        Beamformer variant.
+
+    The implementation scales each inverse-covariance filter by a scalar
+    involving a covariance power. With finite nonzero weights, the default
+    unit-norm normalization cancels this factor, so changing ``order``
+    cannot change the filter direction. This differs from applying a
+    higher inverse power directly to the gain as in the reference. Despite
+    the historical name, this implementation imposes no joint constraints
+    across locations.
 
     References
     ----------
@@ -25,8 +34,8 @@ class SolverHOCMCMV(BaseBeamformer):
         full_name="Higher-Order Covariance Multiple Constrained Minimum Variance",
         category="Beamformers",
         description=(
-            "Multiple-constrained minimum-variance beamformer using higher-order "
-            "covariance statistics (as implemented here)."
+            "Per-location inverse-covariance filters with order-dependent scaling "
+            "that cancels under default unit-norm normalization. No joint constraints."
         ),
         references=[
             "Jonmohamadi, Y., Poudel, G., Innes, C., Weiss, D., Krueger, R., & Jones, R. "
@@ -76,6 +85,13 @@ class SolverHOCMCMV(BaseBeamformer):
         ------
         self : object returns itself for convenience
         """
+        warnings.warn(
+            "HOCMCMV is a legacy per-location filter. It does not impose joint "
+            "constraints. For scalar higher-order unit gain use HOCMV with "
+            "formulation='reference'.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
         wf = self.prepare_whitened_forward(noise_cov)
         data = self.unpack_data_obj(mne_obj)

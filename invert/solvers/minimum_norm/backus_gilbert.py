@@ -4,14 +4,25 @@ import mne
 import numpy as np
 from scipy.spatial.distance import cdist
 
-from ...util import pos_from_forward
 from ..base import BaseSolver, InverseOperator, SolverMeta
 
 logger = logging.getLogger(__name__)
 
 
 class SolverBackusGilbert(BaseSolver):
-    """Class for the Backus Gilbert inverse solution."""
+    """Backus–Gilbert spatial resolution filters.
+
+    For free orientations, the scalar unit-integral constraint extends to
+    three Cartesian constraints. A uniform vector current is reproduced at
+    every location on its identifiable subspace. The pseudoinverse projects
+    onto that subspace when the integrated gain is rank deficient.
+
+    The resolution penalty at distance d is proportional to
+    ``1 + d / distance_scale_mm``. Distances always use the forward's source
+    coordinates. The default 1 mm matches the historical millimetre convention.
+    Set 1000 mm for the flatter spread weighting previously used when external
+    anatomical surfaces were unavailable.
+    """
 
     meta = SolverMeta(
         acronym="BG",
@@ -27,7 +38,10 @@ class SolverBackusGilbert(BaseSolver):
     )
     SUPPORTS_VECTOR_ORIENTATION: bool = True
 
-    def __init__(self, name="Backus-Gilbert", **kwargs):
+    def __init__(self, name="Backus-Gilbert", distance_scale_mm=1.0, **kwargs):
+        self.distance_scale_mm = float(distance_scale_mm)
+        if not np.isfinite(self.distance_scale_mm) or self.distance_scale_mm <= 0:
+            raise ValueError("distance_scale_mm must be positive and finite")
         self.name = name
         return super().__init__(**kwargs)
 
@@ -56,25 +70,39 @@ class SolverBackusGilbert(BaseSolver):
         wf = self.prepare_whitened_forward(noise_cov)
         leadfield = wf.G_white
         _, n_dipoles = leadfield.shape
-        pos = pos_from_forward(forward, verbose=self.verbose)
+        pos = np.asarray(self.forward["source_rr"], dtype=float)
         n_sources = len(pos)
         n_orient = n_dipoles // n_sources  # 1 for fixed, 3 for free
-        dist = cdist(pos, pos)
+        dist = (1000.0 / self.distance_scale_mm) * cdist(pos, pos)
 
+        # Express a uniform physical field in the internal gain coordinates.
+        basis = (
+            np.asarray(self.forward["source_nn"]).reshape(n_sources, 3, 3)
+            if n_orient == 3
+            else np.ones((n_sources, 1, 1))
+        )
+        output_basis = basis
+        if self.depth_weights is not None:
+            output_basis = basis * self.depth_weights.reshape(n_sources, n_orient, 1)
+        L = leadfield @ output_basis.reshape(n_dipoles, n_orient)
+
+        if n_orient == 3 and self.depth_weights is not None:
+            # One sensitivity per location keeps the spread penalty invariant
+            # to independent rotations of each local orientation basis.
+            physical = leadfield * self.depth_weights
+            blocks = physical.reshape(len(physical), n_sources, 3)
+            sensitivity = np.linalg.norm(blocks, axis=(0, 2)) ** self.depth_weighting
+            leadfield = physical / np.repeat(sensitivity, 3)
         F = leadfield @ leadfield.T
-        L = leadfield @ np.ones((n_dipoles, 1))
-
-        # The original implementation computes identical filters for all
-        # orientation components of the same source index; compute once per
-        # source and replicate to dipole rows.
         T_sources = []
         for source_idx in range(n_sources):
             d = np.repeat(dist[source_idx, :], n_orient)
             E_gamma = (leadfield * d) @ leadfield.T + F
             E_gamma_pinv = np.linalg.pinv(E_gamma)
-            T_gamma = (E_gamma_pinv @ L) / (L.T @ E_gamma_pinv @ L)
-            T_sources.append(T_gamma[:, 0])
-        T = np.repeat(np.asarray(T_sources, dtype=float), n_orient, axis=0)
+            numerator = E_gamma_pinv @ L
+            T_gamma = numerator @ np.linalg.pinv(L.T @ numerator)
+            T_sources.append(output_basis[source_idx] @ T_gamma.T)
+        T = np.vstack(T_sources)
 
         inverse_operators = [
             T @ wf.sensor_transform,

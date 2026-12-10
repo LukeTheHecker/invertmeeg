@@ -15,6 +15,12 @@ logger = logging.getLogger(__name__)
 class SolverLCMV(BaseBeamformer):
     """Class for the Linearly Constrained Minimum Variance Beamformer (LCMV) inverse solution.
 
+    For free orientations, ``free_orientation_collapse="optimal"`` maximizes
+    loaded source power, accounting for the sensor noise metric when weight
+    normalization is enabled. The generalized eigenproblem is restricted to
+    observable directions. Use ``free_orientation_collapse="amplitude"``
+    for the vector filter.
+
     References
     ----------
     [1] Van Veen, B. D., & Buckley, K. M. (1988). Beamforming: A versatile
@@ -232,28 +238,44 @@ class SolverLCMV(BaseBeamformer):
 
                 collapse_opt = self.free_orientation_collapse == "optimal"
                 if collapse_opt:
-                    # "max-power" optimal orientation (MNE-style):
-                    #   q = argmax_q  (q^T B q) / (q^T A q),  with
-                    #   A = L^T C_inv L  and  B = L^T C_inv C C_inv L
-                    # Then scalar filter weights are:
-                    #   w = (C_inv L q) / (q^T A q)
-                    #
-                    # This yields a single (scalar) filter per location.
-                    CiL_mat = CiL.reshape(m, n_cols)  # (m, 3*n)
-                    CCiL = (C @ CiL_mat).reshape(m, n_src, 3)
-                    B = np.einsum("mni,mnj->nij", CiL, CCiL, optimize=True)  # (n,3,3)
+                    # MNE max-power criterion: maximize I/G without noise
+                    # normalization, and G/(L.T C_inv N C_inv L) with it.
+                    # N is identity in whitened coordinates; otherwise use
+                    # the same raw noise covariance as weight normalization.
+                    if self.weight_norm:
+                        if use_robust_covariance:
+                            noise_CiL = CiL
+                        else:
+                            # Match the raw-space normalization below, including SSP.
+                            raw = sensor_transform.T @ CiL.reshape(m, n_cols)
+                            if noise_cov_raw is not None:
+                                raw = noise_cov_raw @ raw
+                            noise_CiL = (sensor_transform @ raw).reshape(m, n_src, 3)
+                        denominators = np.einsum(
+                            "mni,mnj->nij", CiL, noise_CiL, optimize=True
+                        )
+                        numerators = G
+                    else:
+                        denominators = G
+                        numerators = np.broadcast_to(np.eye(3), G.shape)
 
                     q = np.zeros((n_src, 3), dtype=float)
                     for i in range(n_src):
-                        Ai = 0.5 * (G[i] + G[i].T)
-                        Bi = 0.5 * (B[i] + B[i].T)
-                        try:
-                            M = np.linalg.solve(Ai, Bi)
-                        except np.linalg.LinAlgError:
-                            M = np.linalg.pinv(Ai, rcond=1e-12) @ Bi
-                        M = 0.5 * (M + M.T)
-                        _evals, evecs = np.linalg.eigh(M)
-                        qi = evecs[:, -1]
+                        # A^-1 B is not symmetric. Whiten the positive
+                        # denominator subspace before the symmetric solve;
+                        # unsupported orientations must not win as null modes.
+                        Di = 0.5 * (denominators[i] + denominators[i].T)
+                        Ni = 0.5 * (numerators[i] + numerators[i].T)
+                        vals, vecs = np.linalg.eigh(Di)
+                        keep = vals > self.rank_tol * max(float(vals[-1]), 0.0)
+                        if not np.any(keep):
+                            continue
+                        basis = vecs[:, keep] / np.sqrt(vals[keep])
+                        reduced = basis.T @ Ni @ basis
+                        reduced = 0.5 * (reduced + reduced.T)
+                        _evals, evecs = np.linalg.eigh(reduced)
+                        qi = basis @ evecs[:, -1]
+                        qi /= np.linalg.norm(qi)
                         j = int(np.argmax(np.abs(qi)))
                         if qi[j] < 0:
                             qi = -qi

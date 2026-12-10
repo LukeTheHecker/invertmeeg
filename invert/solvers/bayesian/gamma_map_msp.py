@@ -5,11 +5,15 @@ from scipy.sparse.csgraph import laplacian
 from invert.util import build_source_adjacency
 
 from ..base import BaseSolver, InverseOperator, SolverMeta
+from ._map import fit_data, map_kernel, patch_basis
 
 
 class SolverGammaMAPMSP(BaseSolver):
     """Class for the Gamma Maximum A Posteriori (Gamma-MAP) inverse solution
     using multiple sparse priors (MSP).
+
+    The patch basis is a package-specific adaptation. The same normalized
+    basis is used for fitting and reconstruction.
 
     References
     ----------
@@ -60,9 +64,9 @@ class SolverGammaMAPMSP(BaseSolver):
             The regularization parameter.
         max_iter : int
             Maximum numbers of iterations to find the optimal hyperparameters.
-            max_iter = 1 corresponds to sLORETA-like solution.
-        p : 0 < p < 2
-            Hyperparameter which controls sparsity. Default: p = 0
+
+        p : float
+            Ignored for Gamma-MAP. Retained for compatibility.
         smoothness_order : int
             Controls the smoothness prior. The higher this integer, the higher
             the pursued smoothness of the inverse solution.
@@ -73,24 +77,17 @@ class SolverGammaMAPMSP(BaseSolver):
         """
         super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
         wf = self.prepare_whitened_forward(noise_cov)
-        data = self.unpack_data_obj(mne_obj)
-        data = wf.sensor_transform @ data
-        leadfield = self.leadfield
-        data_cov = self.data_covariance(data, center=True, ddof=1)
-        L_smooth, _gradient = self.get_smooth_prior_cov(leadfield, smoothness_order)
-        reg_reference = L_smooth @ L_smooth.T
-        reg_reference = 0.5 * (reg_reference + reg_reference.T)
-        if not np.all(np.isfinite(reg_reference)) or np.linalg.norm(reg_reference) == 0:
-            reg_reference = data_cov
-
-        inverse_operators = []
-        self.get_alphas(reference=reg_reference)
-        for alpha in self.alphas:
-            inverse_operator = self.make_source_map_inverse_operator(
-                data, alpha, max_iter=max_iter, p=p, smoothness_order=smoothness_order
-            )
-            inverse_operators.append(inverse_operator)
-
+        data = wf.sensor_transform @ self.unpack_data_obj(mne_obj)
+        gain = wf.G_white
+        _, gradient = self.get_smooth_prior_cov(gain, smoothness_order)
+        basis = patch_basis(gain, gradient)
+        dictionary = gain @ basis
+        self.get_alphas(reference=dictionary @ dictionary.T)
+        scaled = fit_data(data, dictionary)
+        inverse_operators = [
+            map_kernel(dictionary, scaled, alpha, max_iter, basis=basis)
+            for alpha in self.alphas
+        ]
         self.inverse_operators = [
             InverseOperator(inverse_operator @ wf.sensor_transform, self.name)
             for inverse_operator in inverse_operators
@@ -100,77 +97,11 @@ class SolverGammaMAPMSP(BaseSolver):
     def make_source_map_inverse_operator(
         self, B, alpha, max_iter=100, p=0.5, smoothness_order=1
     ):
-        """Computes the source MAP inverse operator based on the M/EEG data.
-
-        Parameters
-        ----------
-        B : numpy.ndarray
-            The M/EEG data matrix (channels, time points).
-        alpha : float
-            The regularization parameter.
-        max_iter : int
-            Maximum numbers of iterations to find the optimal hyperparameters.
-            max_iter = 1 corresponds to sLORETA.
-        p : 0 < p < 2
-            Hyperparameter which controls sparsity. Default: p = 0.5
-        smoothness_order : int
-            Controls the smoothness prior. The higher this integer, the higher
-            the pursued smoothness of the inverse solution.
-
-        Return
-        ------
-        inverse_operator : numpy.ndarray
-            The inverse operator which can be used to compute inverse solutions from new data.
-
-        """
-        L = self.leadfield.copy()
-        db, n = B.shape
-        ds = L.shape[1]
-
-        # Ensure Common average reference
-        B -= B.mean(axis=0)
-        L -= L.mean(axis=0)
-
-        L_smooth, gradient = self.get_smooth_prior_cov(L, smoothness_order)
-        gammas = np.ones(ds, dtype=float)
-        sigma_e = float(alpha) * np.identity(db)
-
-        for _k in range(max_iter):
-            old_gammas = gammas.copy()
-
-            # sigma_b = alpha*I + L_smooth @ diag(gammas) @ L_smooth.T
-            # Since sigma_s = I: diag(gammas) @ I = diag(gammas)
-            sigma_b = sigma_e + (L_smooth * gammas) @ L_smooth.T
-            sigma_b = 0.5 * (sigma_b + sigma_b.T)
-            sigma_b_inv = np.linalg.inv(sigma_b)
-
-            # Compute sigma_b_inv @ L_smooth once, reuse for both terms
-            SiL = sigma_b_inv @ L_smooth  # (m, d)
-            LtSiB = SiL.T @ B  # (d, t)
-
-            term_1 = (gammas / np.sqrt(n)) * np.sqrt(np.sum(LtSiB**2, axis=1))
-            # diag(L.T @ sigma_b_inv @ L) via column-wise dot product
-            denom = np.sum(L_smooth * SiL, axis=0)
-            denom = np.maximum(denom, 1e-15)
-            term_2 = 1 / np.sqrt(denom)
-            gammas = term_1 * term_2
-
-            if not np.all(np.isfinite(gammas)) or np.linalg.norm(gammas) == 0:
-                gammas = old_gammas
-                break
-
-        # Smooth gammas according to smooth priors
-        gammas_final = np.abs(gammas @ gradient)
-        gamma_max = float(np.max(gammas_final))
-        if not np.isfinite(gamma_max) or gamma_max <= 0:
-            gammas_final = np.ones_like(gammas_final)
-        else:
-            gammas_final = gammas_final / gamma_max
-
-        # Final: diag(gammas_final) @ L.T @ inv(alpha*I + L @ diag(gammas_final) @ L.T)
-        sigma_b_final = sigma_e + (L * gammas_final) @ L.T
-        inverse_operator = (gammas_final[:, None] * L.T) @ np.linalg.inv(sigma_b_final)
-        return inverse_operator
+        """Fit at a fixed absolute noise variance in the supplied data units."""
+        _, gradient = self.get_smooth_prior_cov(self.leadfield, smoothness_order)
+        basis = patch_basis(self.leadfield, gradient)
+        dictionary = self.leadfield if basis is None else self.leadfield @ basis
+        return map_kernel(dictionary, B, alpha, max_iter, basis=basis)
 
     @staticmethod
     def frob(x):
@@ -197,13 +128,8 @@ class SolverGammaMAPMSP(BaseSolver):
 
         """
         adjacency = build_source_adjacency(self.forward["src"], verbose=0)
-        gradient = laplacian(adjacency).toarray().astype(np.float32)
+        gradient = laplacian(adjacency).toarray().astype(float)
 
         for _ in range(smoothness_order):
             gradient = gradient @ gradient
-        L = L @ abs(gradient)
-        # L -= L.mean(axis=0)
-        norms = np.linalg.norm(L, axis=0)
-        norms = np.maximum(norms, 1e-15)
-        L /= norms
-        return L, gradient
+        return L @ patch_basis(L, gradient), gradient

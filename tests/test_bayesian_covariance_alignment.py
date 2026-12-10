@@ -72,3 +72,26 @@ def test_covariance_subset_matches_explicit_channel_selection(
     assert np.isfinite(auto_stc.data).all()
     assert automatic.inverse_operators[0].data[0].shape == (3, len(names))
     np.testing.assert_allclose(auto_stc.data, explicit_stc.data, rtol=1e-11, atol=1e-11)
+
+
+@pytest.mark.parametrize(
+    "name", ["subspace-sbl", "subspace-sbl-plus", "ssm", "flex-ssm"]
+)
+def test_subspace_rank_reduced_whitening(discrete_forward_data, name):
+    from invert import Solver
+
+    fwd, evoked = discrete_forward_data
+    n = len(evoked.ch_names)
+    covariance = mne.Covariance(
+        np.eye(n) - np.ones((n, n)) / n, evoked.ch_names, [], [], 24
+    )
+    options = {"n_orders": 0} if name.startswith("subspace") else {}
+    if name.endswith("plus"):
+        options["neighbor_hops"] = 0
+    model = Solver(name, **options)
+    fit = {} if options else {"n_orders": 0}
+    model.make_inverse_operator(fwd, evoked, noise_cov=covariance, n=1, **fit)
+    assert model._sensor_transform.shape == (n - 1, n)
+    result = model.apply_inverse_operator(evoked).data
+    assert np.isfinite(result).all()
+    assert np.any(result)

@@ -322,8 +322,7 @@ class SolverGeneralizedIterative(BaseSolver):
 
     @staticmethod
     def get_covariance_rap(Y, n_comp, *args, lambda_reg1=0.001, **kwargs):
-        """Compute the source covariance matrix for the SSM algorithm."""
-        n_chans, n_time = Y.shape[1]
+        """Project onto the leading n_comp sensor signal directions."""
 
         # Unnormalized Gram matrix; subspace methods are scale-invariant:
         # eigvecs(C) == eigvecs(k*C). Only the eigenvectors are used below.
@@ -415,8 +414,12 @@ class SolverGeneralizedIterative(BaseSolver):
             L = leadfields[jj]
             norm_1 = np.linalg.norm(P_YQ @ L, axis=0)
             norm_2 = np.linalg.norm(Q @ L, axis=0)
-            expression[jj, :] = norm_1 / norm_2
+            expression[jj, :] = np.divide(
+                norm_1, norm_2, out=np.full_like(norm_1, np.nan), where=norm_2 > 0
+            )
 
+        for order, dipole in q_ignore:
+            expression[order, dipole] = np.nan
         return expression
 
     @staticmethod

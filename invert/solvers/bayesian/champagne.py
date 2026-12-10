@@ -4,14 +4,47 @@ import mne
 import numpy as np
 
 from ..base import BaseSolver, InverseOperator, SolverMeta
-from .sbl_core import _cholesky_inv, sbl_iterate
+from .sbl_core import GammaUpdateRule, _cholesky_inv, sbl_iterate
 
 logger = logging.getLogger(__name__)
 EPSILON = 1e-10
 
 
+def _sensor_precision(covariance):
+    """Discard unresolved sensor directions before they corrupt sensitivities."""
+    precision = _cholesky_inv(covariance)
+    tolerance = len(covariance) * np.finfo(float).eps
+    if np.linalg.norm(covariance, 1) * np.linalg.norm(precision, 1) * tolerance < 1:
+        return precision
+    values, vectors = np.linalg.eigh(covariance)
+    keep = values > values.max() * tolerance
+    return (vectors[:, keep] / values[keep]) @ vectors[:, keep].T
+
+
 class SolverChampagne(BaseSolver):
     """Class for Champagne inverse solution (MacKay, Convexity Bound, LowSNR).
+
+    Notes
+    -----
+    LowSNR uses the squared column norm in the source update (Hashemi
+    et al., NeuroImage 239, 118309, Eq. 29). Select Convexity for the
+    former LowSNR behavior. Column norms are evaluated in noise-whitened
+    coordinates, extending the unit-noise equation to colored noise.
+    Convergence uses relative squared posterior change on a stable active set.
+
+    Learned noise and source updates use the same posterior. Full noise
+    solves the FUN covariance equation (Hashemi et al., Joint Learning
+    of Full-structure Noise, Eqs. 12–13). Select Convexity with full
+    noise for the joint FUN update. MacKay with full noise combines a
+    MacKay source step with the FUN noise step. Diagonal noise remains
+    available for applications requiring independent sensor noise.
+    Homoscedastic noise uses the scalar restriction of the same MM bound.
+
+    AR-EM and TEM are approximate temporal variants. Both use a spatial
+    posterior and summed temporal Mahalanobis energy. AR-EM smooths a
+    lag-one correlation estimate instead of optimizing the full temporal
+    likelihood. TEM normalizes a regularized empirical temporal moment.
+    Neither computes the full spatiotemporal posterior.
 
     References
     ----------
@@ -20,6 +53,8 @@ class SolverChampagne(BaseSolver):
     activity and noise in electromagnetic imaging. IEEE Transactions on Medical
     Imaging.
     """
+
+    learned_noise_cov: np.ndarray
 
     meta = SolverMeta(
         acronym="Champagne",
@@ -31,6 +66,8 @@ class SolverChampagne(BaseSolver):
             "multiple update rules and optional noise learning variants."
         ),
         references=[
+            "Hashemi et al. (2021). Unification of sparse Bayesian learning algorithms for electromagnetic brain imaging with the majorization minimization framework. NeuroImage 239, 118309.",
+            "Hashemi et al. Joint Learning of Full-structure Noise in Hierarchical Bayesian Regression Models. IEEE Transactions on Medical Imaging. PMC11957911.",
             "Wipf, D., & Nagarajan, S. (2009). A unified Bayesian framework for MEG/EEG source imaging. NeuroImage, 44(3), 947–966.",
             "Owen, J. P., Wipf, D. P., Attias, H. T., Sekihara, K., & Nagarajan, S. S. (2012). Performance evaluation of the Champagne source reconstruction algorithm on simulated and real M/EEG data. NeuroImage, 60(1), 305–323.",
             "Cai, C., Kang, H., Hashemi, A., Chen, D., Diwakar, M., Haufe, S., Sekihara, K., Wu, W., & Nagarajan, S. S. (2023). Bayesian algorithms for joint estimation of brain activity and noise in electromagnetic imaging. IEEE Transactions on Medical Imaging, 42(3), 762–773.",
@@ -40,7 +77,7 @@ class SolverChampagne(BaseSolver):
     def __init__(
         self,
         name="Champagne",
-        update_rule="MacKay",
+        update_rule=None,
         beta_init=0.5,
         beta_lr=0.01,
         theta=0.01,
@@ -53,8 +90,9 @@ class SolverChampagne(BaseSolver):
         """
         Parameters
         ----------
-        update_rule : str
-            Either of: "MacKay", "Convexity", "MM", "LowSNR", "EM", "AR-EM", "TEM"
+        update_rule : str or None
+            Defaults to Convexity for the FUN and NLChampagne shortcuts,
+            and MacKay otherwise. Available rules include "MacKay", "Convexity", "MM", "LowSNR", "EM", "AR-EM", "TEM"
         beta_init : float
             Initial AR(1) coefficient for AR-EM update rule (default: 0.5)
         beta_lr : float
@@ -70,11 +108,17 @@ class SolverChampagne(BaseSolver):
             - "NLChampagne": Alias for noise_learning_mode="precision"
         noise_learning_mode : str
             How to parameterize learned noise: "diagonal", "homoscedastic", "full", "precision"
-            - "homoscedastic": Learn single scalar variance (like HSChampagne)
+            - "homoscedastic": Learn one scalar variance by MM
             - "diagonal": Learn diagonal elements independently (like NLChampagne diagonal mode)
-            - "full": Learn full covariance matrix (like FUN)
-            - "precision": Use precision-based updates (like NLChampagne)
+            - "full": Learn a full covariance using the FUN geometric mean
+            - "precision": Alias for diagonal noise learning
         """
+        if update_rule is None:
+            update_rule = (
+                "Convexity"
+                if noise_learning.lower() in {"fun", "nlchampagne"}
+                else "MacKay"
+            )
         self.name = update_rule + " " + name
         self.update_rule = update_rule
         self.beta_init = beta_init
@@ -137,7 +181,7 @@ class SolverChampagne(BaseSolver):
             The threshold at which small gammas (dipole candidates) are set to
             zero.
         convergence_criterion : float
-            Minimum change of loss function until convergence is assumed.
+            Relative loss tolerance, or relative squared posterior change for LowSNR.
 
         Return
         ------
@@ -147,6 +191,7 @@ class SolverChampagne(BaseSolver):
         super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
 
         n_chans = self.leadfield.shape[0]
+        supplied_noise = noise_cov is not None
         if noise_cov is None:
             noise_cov = self.make_identity_noise_cov(list(self.forward.ch_names))
         noise_cov, noise_cov_ch_names = self.coerce_noise_cov(noise_cov)
@@ -174,44 +219,73 @@ class SolverChampagne(BaseSolver):
         self.alpha_scaler = 1.0
 
         data = self.unpack_data_obj(mne_obj)
-        data_projected = wf.sensor_transform @ np.asarray(data, dtype=float)
-        noise_cov_projected = wf.projector @ noise_cov @ wf.projector.T
+        # A projected-out direction carries no noise observations. Inverting
+        # it destabilizes full covariance learning. Keep diagonal learning
+        # in physical sensor axes because diagonality depends on the basis.
+        transform = wf.sensor_transform
+        gain = wf.G_white
+        basis = None
+        if wf.n_eff < n_chans and (
+            self.noise_learning_mode in {"homoscedastic", "full"}
+            or (self.noise_learning == "fixed" and self.update_rule.lower() == "lowsnr")
+        ):
+            values, vectors = np.linalg.eigh(wf.projector)
+            basis = vectors[:, values > 0.5]
+            transform = basis.T @ transform
+            gain = basis.T @ gain
+        data_projected = transform @ np.asarray(data, dtype=float)
+        noise_cov_projected = transform @ noise_cov @ transform.T
         noise_cov_projected = 0.5 * (noise_cov_projected + noise_cov_projected.T)
         # Use a normalized shape matrix so alpha controls the noise scale.
         # This keeps noise_cov = alpha * shape_cov dimensionally coherent when
         # alpha is scaled from data covariance.
         noise_eigs = np.linalg.svd(noise_cov_projected, compute_uv=False)
         noise_scale = float(np.max(noise_eigs)) if noise_eigs.size else 1.0
-        if not np.isfinite(noise_scale) or noise_scale <= self.eps:
+        if not np.isfinite(noise_scale) or noise_scale <= 0:
             noise_scale = 1.0
         self.noise_cov_scale = noise_scale
         self.noise_cov_raw = noise_cov_projected
         self.noise_cov = noise_cov_projected / noise_scale
 
         data_cov = self.data_covariance(data_projected, center=True, ddof=1)
-        # Noise-learning variants with Convexity-style updates converge to
-        # the same fixed point regardless of the initial noise level (alpha),
-        # because the update rule doesn't depend on the previous gammas and
-        # the noise is re-estimated every iteration.  Searching over a grid
-        # of alphas just wastes compute and triggers spurious edge-of-grid
-        # warnings from GCV.  Use a single well-scaled initial noise level.
+        # Initialize unit-column source variance from the average squared
+        # matched-filter response. Work in those units so variance floors
+        # and convergence do not depend on the recording amplitude.
+        source_scale = 1.0
+        if self.noise_learning == "learn" or self.update_rule.lower() == "lowsnr":
+            norms = np.maximum(np.linalg.norm(gain, axis=0), self.eps)
+            unit_gain = gain / norms
+            moment = data_projected @ data_projected.T / data_projected.shape[1]
+            matched_power = np.sum(unit_gain * (moment @ unit_gain), axis=0)
+            source_scale = float(np.sqrt(max(float(np.mean(matched_power)), 0.0)))
+            if not np.isfinite(source_scale) or source_scale <= 0:
+                raise ValueError("Champagne requires a nonzero projected signal")
+            if not supplied_noise:
+                noise_scale = float(np.mean(data_projected**2))
+
+        # Use the supplied noise scale as a single initialization.
         if self.noise_learning == "learn" and self.alpha == "auto":
             self.alphas = [float(noise_scale)]
         else:
             self.get_alphas(reference=data_cov)
+        fit_data = data_projected / source_scale
         inverse_operators = []
         original_leadfield = self.leadfield
-        self.leadfield = wf.G_white
+        self.leadfield = gain
         try:
             for alpha in self.alphas:
                 inverse_operator_projected = self.make_champagne(
-                    data_projected,
-                    float(alpha) * float(self.alpha_scaler),
+                    fit_data,
+                    float(alpha) * float(self.alpha_scaler) / source_scale**2,
                     pruning_thresh=pruning_thresh,
                 )
-                inverse_operators.append(
-                    inverse_operator_projected @ wf.sensor_transform
-                )
+                if self.noise_learning == "learn":
+                    self.learned_noise_cov *= source_scale**2
+                    if basis is not None:
+                        self.learned_noise_cov = (
+                            basis @ self.learned_noise_cov @ basis.T
+                        )
+                inverse_operators.append(inverse_operator_projected @ transform)
         finally:
             self.leadfield = original_leadfield
 
@@ -222,7 +296,7 @@ class SolverChampagne(BaseSolver):
         return self
 
     def make_champagne(self, Y, alpha, pruning_thresh=1e-3):
-        """Majority Maximization Champagne method.
+        """Majorization-Minimization Champagne method.
 
         Parameters
         ----------
@@ -244,13 +318,15 @@ class SolverChampagne(BaseSolver):
         L_full_scaled = L_orig / L_norms
         L = L_full_scaled.copy()
 
-        # re-reference data for noise learning modes (FUN/HSChampagne requirement)
+        # Data and gain already share the same sensor projection. Subtracting
+        # only the data's channel mean changes the likelihood.
+        Y_scaled = np.asarray(Y, dtype=float)
         if self.noise_learning == "learn":
-            Y = Y - Y.mean(axis=0)
-
-        Y_scaled = Y.copy()
-
-        scaler = 1.0  # Keep track of scaler even if not used
+            power = float(np.mean(Y_scaled**2)) if Y_scaled.size else 0.0
+            if not np.isfinite(power) or power <= 0:
+                raise ValueError("Noise learning requires finite nonzero data")
+            # A moment can lose rank for short or projected recordings.
+            noise_floor = np.finfo(float).eps * n_chans * power
 
         gammas = np.ones(n_dipoles)
 
@@ -269,7 +345,15 @@ class SolverChampagne(BaseSolver):
                 base_noise_cov = np.diag(np.diag(base_noise_cov))
             elif self.noise_learning_mode == "homoscedastic":
                 base_noise_cov = I_chans
+            elif self.noise_learning_mode == "fixed":
+                raise ValueError(
+                    "Specify a learned noise mode when noise_learning is learn"
+                )
         noise_cov = float(alpha) * base_noise_cov
+        if self.noise_learning == "learn":
+            minimum = np.linalg.eigvalsh(noise_cov)[0]
+            if minimum < noise_floor:
+                noise_cov = noise_cov + (noise_floor - minimum) * I_chans
 
         # Fast path: delegate to shared SBL engine for standard rules
         rule_lower = self.update_rule.lower()
@@ -278,26 +362,26 @@ class SolverChampagne(BaseSolver):
             "convexity",
             "mm",
             "em",
-            "lowsnr",
             "adaptive",
             "dynamic_adaptive",
         }
         if rule_lower in _fast_rules and self.noise_learning != "learn":
-            if rule_lower == "lowsnr":
-                sbl_rule = "convexity"
-            elif rule_lower == "adaptive":
+            sbl_rule: str | GammaUpdateRule
+            if rule_lower == "adaptive":
                 noise_diag_mean = float(np.mean(np.diag(noise_cov)))
 
-                def sbl_rule(mu_x, gammas, z_diag, n_times, _ndm=noise_diag_mean):
+                def adaptive_rule(mu_x, gammas, z_diag, n_times, _ndm=noise_diag_mean):
                     upper = np.mean(mu_x**2, axis=1)
                     snr = upper / _ndm
                     exp = 0.5 + 0.5 / (1 + np.exp(-snr + 5))
                     return (upper / (z_diag + 1e-20)) ** exp
+
+                sbl_rule = adaptive_rule
             elif rule_lower == "dynamic_adaptive":
                 noise_diag_mean = float(np.mean(np.diag(noise_cov)))
                 _iter_count = [0]
 
-                def sbl_rule(
+                def dynamic_rule(
                     mu_x, gammas, z_diag, n_times, _ndm=noise_diag_mean, _it=_iter_count
                 ):
                     upper = np.mean(mu_x**2, axis=1)
@@ -311,6 +395,8 @@ class SolverChampagne(BaseSolver):
                     weighted = (sfact * mackay + (1 - sfact) * convex) ** ifact
                     smooth = 0.1 * (1 - ifact)
                     return (1 - smooth) * weighted + smooth * gammas
+
+                sbl_rule = dynamic_rule
             else:
                 sbl_rule = rule_lower
             result = sbl_iterate(
@@ -318,6 +404,7 @@ class SolverChampagne(BaseSolver):
                 Y=Y_scaled,
                 noise_cov=noise_cov,
                 update_rule=sbl_rule,
+                inverse_fn=_sensor_precision,
                 max_iter=self.max_iter,
                 prune=self.prune,
                 pruning_thresh=pruning_thresh,
@@ -328,14 +415,14 @@ class SolverChampagne(BaseSolver):
             gammas_final = gammas_scaled / (L_norms**2)
             Sigma_y_final = noise_cov + (L_orig * gammas_final) @ L_orig.T
             Sigma_y_final = 0.5 * (Sigma_y_final + Sigma_y_final.T)
-            Sigma_y_final_inv = _cholesky_inv(Sigma_y_final)
+            Sigma_y_final_inv = _sensor_precision(Sigma_y_final)
             return (Sigma_y_final_inv @ L_orig).T * gammas_final[:, None]
 
-        # Legacy path: complex update rules (AR-EM, TEM) or noise learning
+        # Explicit iteration for LowSNR, temporal rules and noise learning.
         # Vectorized initial posterior
         Sigma_y = noise_cov + (L * gammas) @ L.T
         Sigma_y = 0.5 * (Sigma_y + Sigma_y.T)
-        Sigma_y_inv = _cholesky_inv(Sigma_y)
+        Sigma_y_inv = _sensor_precision(Sigma_y)
         SiL = Sigma_y_inv @ L
         mu_x = (SiL.T @ Y_scaled) * gammas[:, None]
 
@@ -363,15 +450,16 @@ class SolverChampagne(BaseSolver):
             B_hat = mu_x_scaled_init.T @ mu_x + self.theta * It
             B = B_hat / self._frob(B_hat)
 
+        fixed_gain_power = None
+        if rule_lower == "lowsnr" and self.noise_learning != "learn":
+            fixed_gain_power = self._whitened_gain_power(L, noise_cov)
+
         for i_iter in range(self.max_iter):
             old_gammas = gammas.copy()
+            previous_mean = mu_x
 
-            joint_diagonal_mm = (
-                self.noise_learning == "learn"
-                and self.noise_learning_mode in {"diagonal", "precision"}
-                and rule_lower in {"convexity", "mm"}
-            )
-            if joint_diagonal_mm:
+            # Compute both updates before changing or pruning any source.
+            if self.noise_learning == "learn":
                 residuals_old = Y_scaled - L @ mu_x
                 noise_cov_next = self._update_noise_covariance_pruned(
                     residuals_old, L, gammas, Sigma_y_inv, noise_cov, n_times
@@ -388,7 +476,22 @@ class SolverChampagne(BaseSolver):
                 upper_term = np.mean(mu_x**2, axis=1)
                 gammas = upper_term / (gammas * z_diag + 1e-20)
 
-            elif rule_lower in {"convexity", "mm", "lowsnr"}:
+            elif rule_lower == "lowsnr":
+                gain_power = (
+                    fixed_gain_power[active_set]
+                    if fixed_gain_power is not None
+                    else self._whitened_gain_power(L, noise_cov)
+                )
+                gammas = np.sqrt(
+                    np.divide(
+                        np.mean(mu_x**2, axis=1),
+                        gain_power,
+                        out=np.zeros_like(gain_power),
+                        where=gain_power > 0,
+                    )
+                )
+
+            elif rule_lower in {"convexity", "mm"}:
                 upper_term = np.mean(mu_x**2, axis=1)
                 gammas = np.sqrt(upper_term / (z_diag + 1e-20))
 
@@ -471,31 +574,30 @@ class SolverChampagne(BaseSolver):
                 gammas = gammas[active_set_idc]
                 L = L[:, active_set_idc]
 
-            if joint_diagonal_mm:
+            if self.noise_learning == "learn":
                 noise_cov = noise_cov_next
-
-            # Other modes retain their existing update schedule.
-            if self.noise_learning == "learn" and not joint_diagonal_mm:
-                # Compute pruned posterior mean using only active columns
-                L_act_full = L_full_scaled[:, active_set]
-                SiL_act = Sigma_y_inv @ L_act_full
-                mu_x_noise = (SiL_act.T @ Y_scaled) * gammas[:, None]
-                residuals = Y_scaled - L_act_full @ mu_x_noise
-                noise_cov = self._update_noise_covariance_pruned(
-                    residuals,
-                    L_act_full,
-                    gammas,
-                    Sigma_y_inv,
-                    noise_cov,
-                    n_times,
-                )
+                if self.noise_learning_mode == "full":
+                    minimum = np.linalg.eigvalsh(noise_cov)[0]
+                    if minimum < noise_floor:
+                        noise_cov = noise_cov + (noise_floor - minimum) * I_chans
+                else:
+                    noise_cov = np.diag(np.maximum(np.diag(noise_cov), noise_floor))
 
             # Recompute posterior with Cholesky
             Sigma_y = noise_cov + (L * gammas) @ L.T
             Sigma_y = 0.5 * (Sigma_y + Sigma_y.T)
-            Sigma_y_inv = _cholesky_inv(Sigma_y)
+            Sigma_y_inv = _sensor_precision(Sigma_y)
             SiL = Sigma_y_inv @ L
             mu_x = (SiL.T @ Y_scaled) * gammas[:, None]
+
+            if rule_lower == "lowsnr":
+                # Algorithm 1 monitors posterior change. A pruning step
+                # changes the support, so compare only on a stable set.
+                if previous_mean.shape == mu_x.shape:
+                    change = np.sum((mu_x - previous_mean) ** 2)
+                    if change <= self.convergence_criterion * np.sum(previous_mean**2):
+                        break
+                continue
 
             # Negative log-marginal-likelihood
             data_fit = np.trace(Sigma_y_inv @ Y_scaled @ Y_scaled.T) / n_times
@@ -508,7 +610,9 @@ class SolverChampagne(BaseSolver):
             loss_list.append(loss)
 
             if len(loss_list) > 1:
-                relative_change = (loss_list[-2] - loss) / abs(loss_list[-2])
+                relative_change = (loss_list[-2] - loss) / max(
+                    abs(loss_list[-2]), np.finfo(float).tiny
+                )
 
                 if self.verbose > 1:
                     logger.debug(
@@ -532,15 +636,11 @@ class SolverChampagne(BaseSolver):
         gammas_scaled[active_set] = gammas
         gammas_final = gammas_scaled / (L_norms**2)
 
-        # Scale noise covariance back if learning was enabled
-        if self.noise_learning == "learn":
-            noise_cov_final = scaler * noise_cov
-        else:
-            noise_cov_final = noise_cov
+        noise_cov_final = noise_cov
 
         Sigma_y = noise_cov_final + (L_orig * gammas_final) @ L_orig.T
         Sigma_y = 0.5 * (Sigma_y + Sigma_y.T)
-        Sigma_y_inv = _cholesky_inv(Sigma_y)
+        Sigma_y_inv = _sensor_precision(Sigma_y)
         inverse_operator = (Sigma_y_inv @ L_orig).T * gammas_final[:, None]
 
         # Store learned noise covariance
@@ -565,152 +665,21 @@ class SolverChampagne(BaseSolver):
 
         return inverse_operator
 
+    def _whitened_gain_power(self, gain, noise):
+        """Column powers for the first-order low-SNR log-det expansion."""
+        values, vectors = np.linalg.eigh(noise)
+        keep = values > self.rank_tol * values.max()
+        if not np.any(keep):
+            raise ValueError("LowSNR needs positive noise power")
+        whitened = (vectors[:, keep].T @ gain) / np.sqrt(values[keep, None])
+        return np.sum(whitened**2, axis=0)
+
     @staticmethod
     def _frob(x):
         """Frobenius norm helper for TEM update rule"""
         if len(x.shape) == 1:
             x = x[:, np.newaxis]
         return np.sqrt(np.trace(x @ x.T))
-
-    def _initialize_noise_covariance(self, Y_scaled, L, n_chans, n_times):
-        """Initialize noise covariance based on learning mode.
-
-        Parameters
-        ----------
-        Y_scaled : array, shape (n_chans, n_times)
-            Scaled measurement data
-        L : array, shape (n_chans, n_dipoles)
-            Lead field matrix
-        n_chans : int
-            Number of channels
-        n_times : int
-            Number of time points
-
-        Returns
-        -------
-        noise_cov : array, shape (n_chans, n_chans) or (n_chans,)
-            Initial noise covariance estimate
-        """
-        if self.noise_learning_mode == "homoscedastic":
-            # HSChampagne: scalar noise variance (identity scaling)
-            # Initialize with small random value
-            return np.identity(n_chans) * 0.01
-
-        elif self.noise_learning_mode == "full":
-            # FUN: full covariance matrix
-            # Initialize with random positive definite matrix
-            A = np.random.rand(n_chans, n_times)
-            A = (A @ A.T) / n_times
-            return A
-
-        elif self.noise_learning_mode in ["diagonal", "precision"]:
-            # NLChampagne: diagonal elements
-            # Initialize with MNE-based estimate
-            lin_lstq = np.linalg.pinv(L) @ Y_scaled
-            residuals = Y_scaled - L @ lin_lstq
-            diag_noise = np.mean(residuals**2, axis=1) + 1e-6
-            return np.diag(diag_noise)
-
-        else:
-            # Default: identity
-            return np.identity(n_chans) * 0.01
-
-    def _update_noise_covariance(
-        self, Y_scaled, L, mu_x, gammas, current_noise_cov, n_times, scaler
-    ):
-        """Update noise covariance based on learning mode.
-
-        Parameters
-        ----------
-        Y_scaled : array, shape (n_chans, n_times)
-            Scaled measurement data
-        L : array, shape (n_chans, n_dipoles)
-            Lead field matrix
-        mu_x : array, shape (n_dipoles, n_times)
-            Current source estimates
-        gammas : array, shape (n_dipoles,)
-            Current source variances
-        current_noise_cov : array
-            Current noise covariance estimate
-        n_times : int
-            Number of time points
-        scaler : float
-            Data scaling factor
-
-        Returns
-        -------
-        noise_cov : array
-            Updated noise covariance estimate
-        """
-        n_chans = L.shape[0]
-        n_dipoles = L.shape[1]
-
-        # Compute residuals
-        residuals = Y_scaled - L @ mu_x
-
-        if self.noise_learning_mode == "homoscedastic":
-            # HSChampagne: scalar variance update (CORRECTED from original)
-            # Original had double squaring error: np.sum(...**2)**2
-            residual_power = np.sum(residuals**2) / n_times
-
-            # Compute approximate degrees of freedom correction
-            # This is a simplified version of the original complex calculation
-            Sigma_y = current_noise_cov + L @ np.diag(gammas) @ L.T
-            Sigma_y_inv = self.robust_inverse(Sigma_y)
-            Sigma_y_inv_L = Sigma_y_inv @ L
-            # Approximate posterior variance diagonal
-            Sigma_X_diag = gammas * (1 - gammas * np.diag(L.T @ Sigma_y_inv_L))
-            dof_correction = (
-                n_chans - n_dipoles + np.sum(Sigma_X_diag / (gammas + 1e-10))
-            )
-
-            scalar_noise = residual_power / (dof_correction + 1e-10)
-            return np.identity(n_chans) * scalar_noise
-
-        elif self.noise_learning_mode == "full":
-            # FUN: full covariance matrix update
-            M_noise = (residuals @ residuals.T) / n_times
-            C_noise = self.robust_inverse(current_noise_cov + 1e-8 * np.eye(n_chans))
-
-            # Use corrected FUN learning (diagonal mode for stability)
-            updated_noise = self._fun_learning_cov_est(
-                C_noise, M_noise, update_mode="diagonal"
-            )
-            return updated_noise
-
-        elif self.noise_learning_mode == "diagonal":
-            # NLChampagne diagonal mode: learn each diagonal element independently
-            diag_residual_power = np.sum(residuals**2, axis=1)
-
-            # Compute current Sigma_y_inv diagonal for normalization
-            Sigma_y = current_noise_cov + L @ np.diag(gammas) @ L.T
-            Sigma_y_inv = self.robust_inverse(Sigma_y)
-            normalization = np.diag(Sigma_y_inv) + 1e-10
-
-            # Convex bound update from NLChampagne
-            diag_noise = np.sqrt(diag_residual_power / (n_times * normalization))
-            return np.diag(diag_noise)
-
-        elif self.noise_learning_mode == "precision":
-            # NLChampagne precision-based update
-            # Update both source precision (Alpha) and noise precision (Lambda)
-            # This uses the dual parameterization from NLChampagne
-
-            # For simplicity, use diagonal update similar to diagonal mode
-            # but with precision-based interpretation
-            diag_residual_power = np.sum(residuals**2, axis=1)
-
-            Sigma_y = current_noise_cov + L @ np.diag(gammas) @ L.T
-            Sigma_y_inv = self.robust_inverse(Sigma_y)
-            precision_update = np.sqrt(
-                diag_residual_power / (n_times * np.diag(Sigma_y_inv) + 1e-10)
-            )
-
-            return np.diag(precision_update)
-
-        else:
-            # No update, return current
-            return current_noise_cov
 
     def _update_noise_covariance_pruned(
         self,
@@ -721,45 +690,29 @@ class SolverChampagne(BaseSolver):
         current_noise_cov,
         n_times,
     ):
-        """Update noise covariance using only pruned (active) arrays.
+        """Minimize the noise MM bound using the current posterior.
 
-        Avoids reconstructing full-size gamma/leadfield arrays and recomputing
-        Sigma_y_inv (already available from main loop).
+        For residual moment M and total sensor precision C the bound is
+        tr(C N) + tr(M inv(N)). Restrict N before minimizing to obtain
+        the scalar and diagonal cases. The full optimum solves N C N = M.
         """
-        n_chans = L_act.shape[0]
-
         if self.noise_learning_mode == "homoscedastic":
-            residual_power = np.sum(residuals**2) / n_times
-            Sigma_y_inv_L = Sigma_y_inv @ L_act
-            Sigma_X_diag = gammas * (1 - gammas * np.sum(L_act * Sigma_y_inv_L, axis=0))
-            n_act = len(gammas)
-            dof = n_chans - n_act + np.sum(Sigma_X_diag / (gammas + 1e-10))
-            return np.eye(n_chans) * (residual_power / (dof + 1e-10))
-
-        elif self.noise_learning_mode == "full":
-            M_noise = (residuals @ residuals.T) / n_times
-            C_noise = _cholesky_inv(current_noise_cov + 1e-8 * np.eye(n_chans))
-            return self._fun_learning_cov_est(C_noise, M_noise, update_mode="diagonal")
-
-        elif self.noise_learning_mode == "diagonal":
-            diag_residual_power = np.sum(residuals**2, axis=1)
-            normalization = np.diag(Sigma_y_inv) + 1e-10
-            return np.diag(np.sqrt(diag_residual_power / (n_times * normalization)))
-
-        elif self.noise_learning_mode == "precision":
-            diag_residual_power = np.sum(residuals**2, axis=1)
-            return np.diag(
-                np.sqrt(diag_residual_power / (n_times * np.diag(Sigma_y_inv) + 1e-10))
+            variance = np.sqrt(np.sum(residuals**2) / (n_times * np.trace(Sigma_y_inv)))
+            return np.eye(L_act.shape[0]) * variance
+        if self.noise_learning_mode == "full":
+            moment = (residuals @ residuals.T) / n_times
+            return self._fun_learning_cov_est(
+                Sigma_y_inv, moment, update_mode="geodesic"
             )
-
-        return current_noise_cov
+        if self.noise_learning_mode in {"diagonal", "precision"}:
+            return np.diag(
+                np.sqrt(np.mean(residuals**2, axis=1) / np.diag(Sigma_y_inv))
+            )
+        raise ValueError(f"Unknown learned noise mode: {self.noise_learning_mode!r}")
 
     @staticmethod
     def _fun_learning_cov_est(C, M, update_mode="diagonal"):
-        """FUN covariance learning update (CORRECTED version).
-
-        This is a corrected implementation of the FUN learning algorithm.
-        Original had bugs in eigenvalue decomposition.
+        """FUN covariance learning update.
 
         Parameters
         ----------
@@ -779,7 +732,7 @@ class SolverChampagne(BaseSolver):
             # Simple diagonal update
             h = np.diag(C)
             g = np.diag(M)
-            p = np.sqrt(g / (h + 1e-10))
+            p = np.sqrt(g / h)
             S = np.diag(p)
 
         elif update_mode == "geodesic":

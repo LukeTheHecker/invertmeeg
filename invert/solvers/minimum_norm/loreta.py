@@ -21,14 +21,22 @@ class SolverLORETA(BaseSolver):
     controls the smoothness order via the fractional matrix power
     ``Lap^p = U diag(λ_i^p) U^T``:
 
-    - ``p < 1``: less smoothness than standard LORETA (more focal solutions)
-    - ``p = 1``: standard LORETA (2nd-order smoothness, default)
-    - ``p > 1``: stronger smoothness (e.g. ``p = 2`` gives the biharmonic)
+    - ``0 < p < 1`` reduces the relative penalty on high graph frequencies.
+    - ``p = 1`` (default) penalizes squared differences along graph edges.
+    - ``p = 2`` penalizes the squared norm of the graph Laplacian of J.
+
+    For the sensitivity-weighted squared Laplacian in Eq. 11 of [2], use
+    ``laplacian_power=2, sensitivity_weighting=True``. This places the
+    column norms of the effective gain on both sides of the penalty.
+    The package uses the source mesh graph in place of a cubic volume
+    stencil. The unweighted graph-gradient penalty remains the default.
 
     References
     ----------
     [1] Pascual-Marqui, R. D. (1999). Review of methods for solving the EEG
     inverse problem. International journal of bioelectromagnetism, 1(1), 75-86.
+    [2] Pascual-Marqui, LORETA technical details and ethical comparisons.
+    https://www.uzh.ch/keyinst/NewLORETA/TechnicalDetails/TechnicalDetails.pdf
 
     """
 
@@ -53,6 +61,7 @@ class SolverLORETA(BaseSolver):
         rank_tol: float = 1e-12,
         eps: float = 1e-15,
         laplacian_power: float = 1.0,
+        sensitivity_weighting: bool = False,
         **kwargs,
     ):
         self.name = name
@@ -61,6 +70,7 @@ class SolverLORETA(BaseSolver):
         self.rank_tol = float(rank_tol)
         self.eps = float(eps)
         self.laplacian_power = float(laplacian_power)
+        self.sensitivity_weighting = bool(sensitivity_weighting)
         super().__init__(**kwargs)
         # LORETA's smoothness penalty can push the optimal alpha above the
         # BaseSolver grid under low SNR; widen to avoid edge saturation.
@@ -141,6 +151,13 @@ class SolverLORETA(BaseSolver):
         n_orient = getattr(self, "_n_orient", 1)
         if n_orient > 1 and penalty.shape[0] != LTL.shape[0]:
             penalty = np.kron(penalty, np.eye(n_orient))
+
+        if self.sensitivity_weighting:
+            blocks = leadfield.reshape(len(leadfield), -1, n_orient)
+            sensitivity = np.linalg.norm(blocks, axis=(0, 2))
+            weights = np.repeat(sensitivity, n_orient)
+            penalty = weights[:, None] * penalty * weights[None, :]
+            max_eig_penalty = float(np.linalg.eigvalsh(penalty)[-1])
 
         if alpha == "auto":
             r_grid = np.asarray(self.r_values, dtype=float)

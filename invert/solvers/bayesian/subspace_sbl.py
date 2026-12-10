@@ -32,6 +32,7 @@ from scipy.sparse.csgraph import laplacian
 
 from invert.util import build_source_adjacency
 
+from .._ssm import ssm_coordinates
 from ..base import BaseSolver, InverseOperator, SolverMeta
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,7 @@ class SolverSubspaceSBL(BaseSolver):
     ):
         super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
         wf = self.prepare_whitened_forward(noise_cov)
+        self._ssm_whitened = wf.whitener_mode != "none"
         self.is_prepared = False
         data = self.unpack_data_obj(mne_obj)
         data = wf.sensor_transform @ data
@@ -194,13 +196,12 @@ class SolverSubspaceSBL(BaseSolver):
             n_comp = deepcopy(n)
 
         # Scale per channel type
-        Y_work = deepcopy(Y)
-        channel_types = self.forward["info"].get_channel_types()
-        for ch_type in set(channel_types):
-            sel = np.where(np.array(channel_types) == ch_type)[0]
-            C_ch = Y_work[sel] @ Y_work[sel].T
-            scaler = np.sqrt(np.trace(C_ch)) / C_ch.shape[0]
-            Y_work[sel] /= scaler
+        Y_work, leadfields = ssm_coordinates(
+            Y,
+            leadfields,
+            self.forward["info"].get_channel_types(),
+            whitened=self._ssm_whitened,
+        )
 
         # SSM data projection matrix
         M_Y = Y_work.T @ Y_work

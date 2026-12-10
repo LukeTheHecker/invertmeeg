@@ -17,7 +17,10 @@ def _patch_dictionary(adjacency):
     adjacency.eliminate_zeros()
     identity = sparse.eye(adjacency.shape[0], format="csr")
     degree = np.asarray(adjacency.sum(axis=1)).ravel()
-    step = 0.5 * (identity + adjacency @ sparse.diags(1 / np.maximum(degree, 1)))
+    # An isolated vertex retains all its mass at every diffusion step.
+    walk = adjacency @ sparse.diags(1 / np.maximum(degree, 1))
+    walk += sparse.diags((degree == 0).astype(float))
+    step = 0.5 * (identity + walk)
     patches = [identity]
     diffusion = identity
     for order in range(1, 11):
@@ -238,7 +241,7 @@ class SolverVesper(BaseSolver):
         gain = self._whitener.G_white
         data = self._whitener.sensor_transform @ data
         n_sensors, n_locations = gain.shape
-        if not self.include_dc and data.shape[1] > 1:
+        if not self.include_dc:
             data = data - data.mean(axis=1, keepdims=True)
         if not np.any(data):
             return self.source_to_object(np.zeros((n_locations, data.shape[1])))

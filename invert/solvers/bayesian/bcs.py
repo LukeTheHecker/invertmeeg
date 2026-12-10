@@ -7,6 +7,9 @@ from ..base import BaseSolver, SolverMeta
 class SolverBCS(BaseSolver):
     """Class for the Bayesian Compressed Sensing (BCS) inverse solution [1].
 
+    The likelihood uses the same sensor transform for data and gain.
+    Supply reference projections through the forward or data object.
+
     References
     ----------
     [1] Ji, S., Xue, Y., & Carin, L. (2008). Bayesian compressive sensing. IEEE
@@ -120,8 +123,8 @@ class SolverBCS(BaseSolver):
         L = self.leadfield_norm
         n_dipoles = L.shape[1]
 
-        # preprocessing
-        y -= y.mean(axis=0)
+        if not np.any(y):
+            return np.zeros((n_dipoles, n_times))
 
         alphas = np.ones(n_dipoles)
         D = np.diag(alphas)
@@ -147,7 +150,7 @@ class SolverBCS(BaseSolver):
             delta = np.max(np.abs(np.log(alphas_new + eps) - np.log(alphas + eps)))
             alphas = alphas_new
 
-            D = np.diag(alphas) + eps
+            D = np.diag(np.maximum(alphas, eps))
             sigma = np.linalg.inv(alpha_0 * LLT + D)
             mu = alpha_0 * sigma @ L.T @ y
 

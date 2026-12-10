@@ -8,6 +8,16 @@ from scipy.stats import pearsonr
 from invert.util import build_source_adjacency
 
 
+def normalize_sensor_data(x, *, center):
+    """Match network inputs for single recordings and simulated batches."""
+    if center and x.shape[-2] > 1:
+        x = x - x.mean(axis=-2, keepdims=True)
+    norms = np.linalg.norm(x, axis=-2, keepdims=True)
+    x = x / np.where(norms > 0, norms, 1.0)
+    scale = np.max(np.abs(x), axis=(-2, -1), keepdims=True)
+    return x / np.where(scale > 0, scale, 1.0)
+
+
 def rescale_sources(leadfield, source_pred, y_original):
     """
     Rescale the predicted sources to match the original data.
@@ -30,7 +40,10 @@ def rescale_sources(leadfield, source_pred, y_original):
     y_pred = leadfield @ source_pred
 
     # Calculate the scaling factor
-    scaling_factor = np.sum(y_original * y_pred) / np.sum(y_pred**2)
+    power = np.sum(y_pred**2)
+    if power == 0:
+        return np.zeros_like(source_pred)
+    scaling_factor = np.sum(y_original * y_pred) / power
 
     # Apply the scaling factor to the predicted sources
     source_pred_scaled = source_pred * scaling_factor

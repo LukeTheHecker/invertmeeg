@@ -10,6 +10,7 @@ from scipy.sparse.csgraph import laplacian
 
 from invert.util import build_source_adjacency
 
+from .._ssm import ssm_coordinates
 from ..base import BaseSolver, SolverMeta
 from ..beamformers.flex_esmv import SolverFlexESMV
 from ..music.signal_subspace_matching import SolverSignalSubspaceMatching
@@ -191,15 +192,12 @@ class SolverChimera(BaseSolver):
     def _ssm_smooth_ratio(self, Y: np.ndarray) -> float:
         """Compute max score(order>0) / max score(order==0) with P_A=0."""
         # Mirror SSM's per-channel-type scaling for stability
-        channel_types = self.forward["info"].get_channel_types()
-        for ch_type in set(channel_types):
-            selection = np.where(np.array(channel_types) == ch_type)[0]
-            if selection.size == 0:
-                continue
-            C = Y[selection, :] @ Y[selection, :].T
-            scaler = float(np.sqrt(np.trace(C)) / C.shape[0])
-            if scaler > 0:
-                Y[selection, :] /= scaler
+        Y, fields = ssm_coordinates(
+            Y,
+            self._detect_leadfields,
+            self.forward["info"].get_channel_types(),
+            whitened=self._noise_cov is not None,
+        )
 
         n_time = Y.shape[1]
         M_Y = Y.T @ Y
@@ -209,7 +207,7 @@ class SolverChimera(BaseSolver):
 
         # Order scores (P_A=0 ⇒ R=I)
         scores = []
-        for lf in self._detect_leadfields:
+        for lf in fields:
             upper = np.einsum("ij,ij->j", lf, C @ lf)
             lower = np.einsum("ij,ij->j", lf, lf) + 1e-20
             scores.append(float(np.max(upper / lower)))

@@ -8,6 +8,12 @@ class SolverMUSIC(BaseSolver):
     """Class for the Multiple Signal Classification (MUSIC) inverse solution
         [1].
 
+    Attributes
+    ----------
+    subspace_scores_ : ndarray of shape (n_dipoles,)
+        Unthresholded projection scores from the last fit. These describe
+        subspace alignment before support selection and amplitude fitting.
+
     References
     ----------
     [1] Baillet, S., Mosher, J. C., & Leahy, R. M. (2001). Electromagnetic brain
@@ -61,8 +67,9 @@ class SolverMUSIC(BaseSolver):
             "enhanced" (default, robust for correlated sources), "auto", "L",
             "drop", or "mean" to use base class estimate_n_sources.
         stop_crit : float
-            Criterion to stop recursions. The lower, the more dipoles will be
-            incorporated.
+            Minimum subspace score. The final amplitudes come from a
+            regularized fit on the selected support. If no score qualifies,
+            retain the strongest positive scores up to the signal rank.
 
         Return
         ------
@@ -102,6 +109,9 @@ class SolverMUSIC(BaseSolver):
 
         # Data Covariance (unnormalized Gram matrix)
         # Subspace methods are scale-invariant: eigvecs(C) == eigvecs(k*C).
+        if not np.any(y):
+            self.subspace_scores_ = np.zeros(n_dipoles)
+            return np.zeros((n_dipoles, n_chans))
         C = y @ y.T
         U, D, _ = np.linalg.svd(C, full_matrices=False)
 
@@ -128,13 +138,12 @@ class SolverMUSIC(BaseSolver):
             norm_1 = np.linalg.norm(Ps @ l)
             norm_2 = np.linalg.norm(l)
             mu[p] = norm_1 / norm_2 if norm_2 > 0 else 0.0
-        mu[mu < stop_crit] = 0
-
-        dipole_idc = np.where(mu != 0)[0]
-        # If no dipole passes the threshold, use the dipole(s) with largest mu
-        if len(dipole_idc) == 0:
-            n_take = min(max(1, n_comp), n_dipoles)
-            dipole_idc = np.argsort(mu)[-n_take:][::-1]
+        self.subspace_scores_ = mu
+        dipole_idc = np.flatnonzero((mu >= stop_crit) & (mu > 0))
+        if not len(dipole_idc):
+            positive = np.flatnonzero(mu > 0)
+            ranked = np.argsort(-mu[positive], kind="stable")
+            dipole_idc = positive[ranked[:n_comp]]
         # x_hat = np.zeros((n_dipoles, n_time))
         # x_hat[dipole_idc, :] = np.linalg.pinv(leadfield[:, dipole_idc]) @ y
         # return x_hat

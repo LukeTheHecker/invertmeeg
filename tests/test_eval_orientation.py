@@ -170,6 +170,11 @@ def test_orientation_emd_on_tangential(solver_name, tangential_setup):
     emds = {ori: [] for ori in orientations}
 
     extra_kwargs = dict(alpha=ALPHA, epochs=1, n=2, k=2)
+    if solver_name == "source-map-msp":
+        # At 0.1 the nonconvex penalty suppresses all PCA patches here.
+        # EMD requires positive mass. Compare both orientations at equal
+        # lower regularization and require a defined distance for every seed.
+        extra_kwargs["alpha"] = 0.01
     if solver_name in MUSIC_SOLVERS:
         extra_kwargs["stop_crit"] = 0.1
 
@@ -187,6 +192,8 @@ def test_orientation_emd_on_tangential(solver_name, tangential_setup):
             stc = solver.apply_inverse_operator(evoked_test)
             source_pred = np.sum(stc.data**2, axis=1)
             emd_val = _eval_emd(dist_matrix, x_true, source_pred)
+            if solver_name == "source-map-msp":
+                assert np.isfinite(emd_val)
             emds[ori].append(emd_val)
 
     fixed_med = float(np.nanmedian(emds["fixed"]))

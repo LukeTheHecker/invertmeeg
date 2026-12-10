@@ -11,6 +11,11 @@ logger = logging.getLogger(__name__)
 class SolverNLChampagne(BaseSolver):
     """Class for the Noise Learning Champagne (Champagne-NL) inverse solution.
 
+    Source and channel variances are initialized randomly and updated
+    from the same posterior using mean temporal energies. The stopping
+    criterion uses the corresponding mean covariance objective. Repeated
+    fits can differ unless the NumPy random state is reproduced.
+
     References
     ----------
     [1] Cai, C., Hashemi, A., Diwakar, M., Haufe, S., Sekihara, K., & Nagarajan,
@@ -57,7 +62,7 @@ class SolverNLChampagne(BaseSolver):
         mne_obj : [mne.Evoked, mne.Epochs, mne.io.Raw]
             The MNE data object.
         alpha : float
-            The regularization parameter.
+            Accepted for API compatibility. This method learns channel variances.
         max_iter : int
             Maximum number of iterations.
         noise_cov : [None, numpy.ndarray]
@@ -120,7 +125,7 @@ class SolverNLChampagne(BaseSolver):
         Y : array, shape (n_sensors,)
             measurement vector, capturing sensor measurements
         alpha : float
-            The regularization parameter.
+            Accepted for API compatibility. This method learns channel variances.
         max_iter : int, optional
             The maximum number of inner loop iterations
         prune : bool
@@ -143,17 +148,19 @@ class SolverNLChampagne(BaseSolver):
 
         # Scaling of the data (necessary for convergence criterion and pruning
         # threshold)
-        Y_scaled = Y.copy()
-        Y_scaled /= abs(Y_scaled).mean()
+        Y_scaled = np.array(Y, dtype=float, copy=True)
+        scale = np.abs(Y_scaled).mean() if Y_scaled.size else 0.0
+        if not np.isfinite(scale) or scale == 0:
+            raise ValueError("NL-Champagne requires finite data with nonzero amplitude")
+        Y_scaled /= scale
 
         alpha = np.random.rand(n_dipoles)
-        llambda = np.random.rand(n_chans)
+        noise_floor = np.finfo(float).eps * n_chans * np.mean(Y_scaled**2)
+        llambda = np.maximum(np.random.rand(n_chans), noise_floor)
 
-        loss_list = []
+        previous = None
 
         for i in range(max_iter):
-            previous_alpha = alpha.copy()
-
             # Sigma_y = L @ diag(alpha) @ L.T + diag(llambda)
             # Using broadcasting: (L * alpha) @ L.T avoids d×d matrix
             Sigma_y = (L * alpha) @ L.T + np.diag(llambda)
@@ -167,52 +174,42 @@ class SolverNLChampagne(BaseSolver):
 
             # z_hat = diag(L.T @ Sigma_y_inv @ L) via column-wise dot
             z_hat = np.sum(L * SiL, axis=0)  # (d,)
-            C_s_bar = np.sum(s_bar**2, axis=1)  # (d,)
+            C_s_bar = np.mean(s_bar**2, axis=1)  # (d,)
 
-            alpha = np.sqrt(C_s_bar / (z_hat + 1e-20))
+            alpha = np.sqrt(
+                np.divide(C_s_bar, z_hat, out=np.zeros_like(z_hat), where=z_hat > 0)
+            )
 
             # 2) LLambda update
             Y_hat = L @ s_bar
 
             # Convex Bound update
-            llambda = np.sqrt(
-                np.sum((Y_scaled - Y_hat) ** 2, axis=1) / (np.diag(Sigma_y_inv) + 1e-20)
+            llambda = np.maximum(
+                np.sqrt(
+                    np.mean((Y_scaled - Y_hat) ** 2, axis=1) / np.diag(Sigma_y_inv)
+                ),
+                noise_floor,
             )
 
-            # 3) Check convergence
-            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-                sign, log_det_Sigma_y = np.linalg.slogdet(Sigma_y)
-            if sign <= 0 or not np.isfinite(log_det_Sigma_y):
-                log_det_Sigma_y = np.finfo(float).max / 2
-            # tr(Sigma_y_inv @ Y @ Y.T) / n_times
-            summation = float(np.sum(SiY * Y_scaled)) / n_times
-            loss = log_det_Sigma_y + summation
-
-            loss_list.append(loss)
-            if self.verbose > 1:
-                logger.debug(
-                    f"iter {i}: loss {loss:.2f} ({log_det_Sigma_y:.2f} + {summation / n_times:.2f})"
+            # Cai et al., Table 1. Both updates and the evidence use temporal
+            # means, keeping the solution invariant to repeated observations.
+            sign, log_det = np.linalg.slogdet(Sigma_y)
+            loss = log_det + float(np.sum(SiY * Y_scaled)) / n_times
+            if sign <= 0 or not np.isfinite(loss):
+                raise ValueError(
+                    "NL-Champagne requires a positive definite sensor model"
                 )
-
-            if (
-                loss == float("-inf")
-                or loss == float("inf")
-                or np.linalg.norm(alpha) == 0
-            ):
-                alpha = previous_alpha
-                break
-
-            # Check convergence only after first iteration
-            if len(loss_list) > 1:
-                change = abs(1 - (loss_list[-1] / loss_list[-2]))
-                if change < convergence_criterion:
-                    if self.verbose > 0:
-                        logger.info("Converged!")
-                    break
+            if self.verbose > 1:
+                logger.debug(f"iter {i}: mean covariance objective {loss:.2f}")
 
             if prune:
                 prune_candidates = alpha < (pruning_thresh * alpha.max())
                 alpha[prune_candidates] = 0
+            if previous is not None:
+                change = abs(loss - previous) / max(abs(previous), np.finfo(float).tiny)
+                if change < convergence_criterion:
+                    break
+            previous = loss
 
         # Final inverse: diag(alpha) @ L.T @ Sigma_y_inv
         Sigma_y = (L * alpha) @ L.T + np.diag(llambda)

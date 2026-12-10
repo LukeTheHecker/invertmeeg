@@ -30,7 +30,7 @@ from .torch_utils import (
     get_torch_device,
     loss_from_name,
 )
-from .utils import rescale_sources
+from .utils import normalize_sensor_data, rescale_sources
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +61,8 @@ class _FCNet(nn.Module):
 
 class SolverFC(BaseSolver):
     """Class for the Fully-Connected Neural Network (FC) for
-    EEG inverse solutions.
-
+    EEG inverse solutions. Set legacy_preprocessing=True for historical
+    per-recording training scaling without per-time normalization.
     """
 
     meta = SolverMeta(
@@ -76,7 +76,8 @@ class SolverFC(BaseSolver):
         references=["Lukas Hecker 2025, unpublished"],
     )
 
-    def __init__(self, name="Fully-Connected", **kwargs):
+    def __init__(self, name="Fully-Connected", *, legacy_preprocessing=False, **kwargs):
+        self.legacy_preprocessing = legacy_preprocessing
         self.name = name
         self.model = None
         self.optimizer = None
@@ -225,9 +226,7 @@ class SolverFC(BaseSolver):
 
         """
 
-        y = deepcopy(data)
-        y /= np.linalg.norm(y, axis=0)
-        y /= abs(y).max()
+        y = normalize_sensor_data(data, center=False)
 
         n_channels, n_times = y.shape
 
@@ -338,30 +337,22 @@ class SolverFC(BaseSolver):
 
     def create_generator(self):
         """Create the data generator used for the simulations."""
-        from ...simulate import SimulationConfig
-
-        config = SimulationConfig(
-            batch_size=self.batch_size,
-            batch_repetitions=self.batch_repetitions,
-            n_sources=self.n_sources,
-            n_orders=self.n_orders,
-            n_timepoints=self.n_timepoints,
-            snr_range=self.snr_range,
-            add_forward_error=self.add_forward_error,
-            forward_error=self.forward_error,
-            correlation_mode=self.correlation_mode,
-            noise_color_coeff=self.noise_color_coeff,
-        )
-        sim_gen = SimulationGenerator(self.forward, config=config)
+        sim_gen = SimulationGenerator(self.forward, config=self.simulation_config)
 
         def _fc_generator():
             for x, y, _info in sim_gen.generate():
+                x = self._sensor_transform @ x
+                if self.legacy_preprocessing:
+                    scale = np.max(np.abs(x), axis=(1, 2), keepdims=True)
+                    x = x / np.where(scale > 0, scale, 1.0)
+                else:
+                    x = normalize_sensor_data(x, center=False)
                 # x: (batch, n_channels, n_timepoints) -> (batch, n_timepoints, n_channels)
                 x = np.swapaxes(x, 1, 2)
-                x = np.stack([xx / np.max(abs(xx)) for xx in x], axis=0)
                 # y: (batch, n_dipoles, n_timepoints) -> (batch, n_timepoints, n_dipoles)
                 y = np.swapaxes(y, 1, 2)
-                y = np.stack([(yy.T / np.max(abs(yy), axis=1)).T for yy in y], axis=0)
+                scale = np.max(np.abs(y), axis=2, keepdims=True)
+                y = y / np.where(scale > 0, scale, 1.0)
                 yield x, y
 
         self.generator = _fc_generator()

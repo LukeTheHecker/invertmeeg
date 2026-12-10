@@ -30,7 +30,7 @@ from .torch_utils import (
     get_torch_device,
     loss_from_name,
 )
-from .utils import rescale_sources
+from .utils import normalize_sensor_data, rescale_sources
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +69,8 @@ class _LSTMNet(nn.Module):
 
 class SolverLSTM(BaseSolver):
     """Class for the Long-Short Term Memory Neural Network (LSTM) for
-    EEG inverse solutions.
-
+    EEG inverse solutions. Set legacy_preprocessing=True to omit training
+    centering and scaling while retaining the fitted sensor transform.
     """
 
     meta = SolverMeta(
@@ -84,7 +84,8 @@ class SolverLSTM(BaseSolver):
         references=["Lukas Hecker 2025, unpublished"],
     )
 
-    def __init__(self, name="LSTM", **kwargs):
+    def __init__(self, name="LSTM", *, legacy_preprocessing=False, **kwargs):
+        self.legacy_preprocessing = legacy_preprocessing
         self.name = name
         self.model = None
         self.optimizer = None
@@ -227,10 +228,7 @@ class SolverLSTM(BaseSolver):
             The source esimate.
 
         """
-        y = deepcopy(data)
-        y -= y.mean(axis=0)
-        y /= np.linalg.norm(y, axis=0)
-        y /= abs(y).max()
+        y = normalize_sensor_data(data, center=True)
 
         n_channels, n_times = y.shape
 
@@ -349,6 +347,9 @@ class SolverLSTM(BaseSolver):
         # Wrap the generator to transpose and return (x, y) in the right format for LSTM
         def wrapped_generator():
             for x, y, _info in sim_gen.generate():
+                x = self._sensor_transform @ x
+                if not self.legacy_preprocessing:
+                    x = normalize_sensor_data(x, center=True)
                 # Transpose from (batch, channels, timepoints) to (batch, timepoints, channels)
                 x = np.swapaxes(x, 1, 2)
                 # Transpose from (batch, dipoles, timepoints) to (batch, timepoints, dipoles)

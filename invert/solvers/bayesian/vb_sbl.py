@@ -21,6 +21,8 @@ class SolverVBSBL(BaseSolver):
 
     The implementation uses efficient sensor-space updates (invert m×m matrices)
     and returns the posterior mean as a linear inverse operator.
+
+    Fitting and reconstruction use the same aligned sensor transform.
     """
 
     meta = SolverMeta(
@@ -66,7 +68,6 @@ class SolverVBSBL(BaseSolver):
 
         wf = self.prepare_whitened_forward(noise_cov)
         Y = self.unpack_data_obj(mne_obj)
-        Y = Y - Y.mean(axis=0, keepdims=True)
         Yw = wf.sensor_transform @ Y
 
         data_cov = self.data_covariance(Yw, center=False, ddof=1)

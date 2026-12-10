@@ -34,8 +34,11 @@ DATA_DEPENDENT_SOLVERS = {
 # with a plain Evoked object; they need a dedicated test with proper setup.
 NN_SOLVERS = {"FC", "CovCNN", "LSTM", "CNN"}
 
-# Solvers that don't accept alpha="auto"
-NO_AUTO_ALPHA = {"sLORETA"}
+
+def _smoke_alpha(name):
+    # Exercise nonempty sparse fits. The strong-penalty case is tested separately.
+    return 0.01 if name.lower() == "source-map-msp" else 0.1
+
 
 # Solvers that are listed in config but not wired up in Solver()
 KNOWN_MISSING = {
@@ -93,7 +96,7 @@ def test_solver_smoke(solver_name, forward_model, simulated_evoked, leadfield):
     n_chans, n_dipoles = leadfield.shape
     n_time = simulated_evoked.data.shape[1]
 
-    alpha = 0.1 if solver_name in NO_AUTO_ALPHA else 0.1
+    alpha = _smoke_alpha(solver_name)
     solver = Solver(solver_name)
 
     extra_kwargs = dict(alpha=alpha, epochs=1, n=2, k=2)
@@ -133,7 +136,7 @@ def test_solver_fixed_orientation_smoke(
 
     solver = Solver(solver_name, orientation="fixed")
 
-    extra_kwargs = dict(alpha=0.1, epochs=1, n=2, k=2)
+    extra_kwargs = dict(alpha=_smoke_alpha(solver_name), epochs=1, n=2, k=2)
     if solver_name in MUSIC_SOLVERS:
         extra_kwargs["stop_crit"] = 0.1
 
@@ -163,7 +166,7 @@ def test_solver_pca_orientation_smoke(
 
     solver = Solver(solver_name, orientation="pca")
 
-    extra_kwargs = dict(alpha=0.1, epochs=1, n=2, k=2)
+    extra_kwargs = dict(alpha=_smoke_alpha(solver_name), epochs=1, n=2, k=2)
     if solver_name in MUSIC_SOLVERS:
         extra_kwargs["stop_crit"] = 0.1
 

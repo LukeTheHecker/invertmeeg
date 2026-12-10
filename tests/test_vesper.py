@@ -45,3 +45,41 @@ def test_vesper_pca_orientation_accepts_empty_signal(
     zero_estimate = solver.apply_inverse_operator(zeros)
     assert zero_estimate.data.shape == estimate.data.shape
     assert not np.any(zero_estimate.data)
+
+
+def test_vesper_single_sample_is_entirely_dc(forward_model, sensor_info, leadfield):
+    evoked = mne.EvokedArray(leadfield[:, [4]], sensor_info, verbose=False)
+    for include_dc in (False, True):
+        model = Solver("vesper", include_dc=include_dc).make_inverse_operator(
+            forward_model, evoked
+        )
+        result = model.apply_inverse_operator(evoked).data
+        assert np.isfinite(result).all()
+        assert bool(np.any(result)) == include_dc
+
+
+def test_patch_mass_is_preserved_at_isolated_vertices():
+    from scipy.sparse import csr_matrix
+
+    from invert.solvers.music.vesper import _patch_dictionary
+
+    graph = csr_matrix([[0, 1, 0], [1, 0, 0], [0, 0, 0]])
+    atoms = _patch_dictionary(graph)
+    np.testing.assert_allclose(np.asarray(atoms.sum(axis=0)), 1.0)
+    np.testing.assert_allclose(atoms.toarray()[2, 2::3], 1.0)
+
+
+def test_projection_scores_match_incremental_least_squares_energy():
+    from invert.solvers.music.vesper import _projection_scores
+
+    rng = np.random.default_rng(32)
+    gain = rng.normal(size=(10, 6))
+    data = rng.normal(size=(6, 20))
+    scores, baseline = _projection_scores(gain, data @ data.T, [0, 2], 10)
+    for i in range(10):
+        if i in (0, 2):
+            assert np.isneginf(scores[i])
+            continue
+        design = gain[[0, 2, i]].T
+        fitted = design @ np.linalg.lstsq(design, data, rcond=None)[0]
+        np.testing.assert_allclose(baseline + scores[i], np.sum(fitted**2))

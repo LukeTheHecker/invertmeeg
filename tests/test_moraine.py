@@ -84,3 +84,15 @@ def test_pca_orientation_and_empty_recording(
     assert np.isfinite(data).all() and np.any(data)
     zeros = mne.EvokedArray(np.zeros_like(evoked.data), evoked.info, verbose=False)
     assert not np.any(model.apply_inverse_operator(zeros).data)
+
+
+@pytest.mark.parametrize("length", [1, 2, 9, 80, 81])
+def test_band_moments_reconstruct_time_domain_second_moment(length):
+    from invert.solvers.bayesian.moraine import _bands
+
+    data = np.random.default_rng(42).normal(size=(5, length))
+    _, _, sizes, moments = _bands(data)
+    assert sizes.sum() == length
+    np.testing.assert_allclose(
+        np.average(moments, weights=sizes, axis=0), data @ data.T / length, atol=1e-14
+    )
