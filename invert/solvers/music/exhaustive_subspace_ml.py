@@ -69,7 +69,9 @@ class SolverExhaustiveSubspaceML(BaseSolver):
         penalty_mode="bic_per_timepoint",
         **kwargs,
     ):
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
 
         data = self.unpack_data_obj(mne_obj)
@@ -226,7 +228,9 @@ class SolverGreedyML(BaseSolver):
         penalty_mode="bic_per_timepoint",
         **kwargs,
     ):
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
 
         data = self.unpack_data_obj(mne_obj)

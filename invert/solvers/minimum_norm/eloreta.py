@@ -5,6 +5,12 @@ import numpy as np
 from scipy.linalg import pinv
 
 from ..base import BaseSolver, InverseOperator, SolverMeta
+from ..orientation import (
+    gain_in_weight_basis,
+    inverse_sqrt_blocks,
+    kernel_in_forward_basis,
+    validate_vector_weights,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +46,13 @@ class SolverELORETA(BaseSolver):
         name="Exact Low Resolution Tomography",
         use_noise_whitener: bool = True,
         use_trace_normalization: bool = True,
+        vector_weights: str = "cartesian",
         rank_tol: float = 1e-12,
         eps: float = 1e-15,
         **kwargs,
     ):
         self.name = name
+        self.vector_weights = validate_vector_weights(vector_weights)
         self.use_noise_whitener = bool(use_noise_whitener)
         self.use_trace_normalization = bool(use_trace_normalization)
         self.rank_tol = float(rank_tol)
@@ -84,7 +92,9 @@ class SolverELORETA(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         if noise_cov is not None:
             self.coerce_noise_cov(noise_cov)
 
@@ -134,9 +144,17 @@ class SolverELORETA(BaseSolver):
 
         inverse_operators = []
         original_leadfield = self.leadfield
-        self.leadfield = leadfield
+        self.leadfield, axes = gain_in_weight_basis(
+            leadfield, self.forward, self.vector_weights
+        )
         try:
             for alpha in self.alphas:
+                if self._free_orientation and self.vector_weights == "block":
+                    kernel = self._vector_kernel(leadfield, alpha, max_iter, stop_crit)
+                    inverse_operators.append(
+                        float(leadfield_scale) * kernel @ sensor_transform
+                    )
+                    continue
                 W = self.calc_W(alpha, max_iter=max_iter, stop_crit=stop_crit)
 
                 # More efficient computation avoiding explicit W_inv matrix construction
@@ -155,7 +173,9 @@ class SolverELORETA(BaseSolver):
                     float(leadfield_scale) * inverse_operator_eff
                 ) @ sensor_transform
 
-                inverse_operators.append(inverse_operator)
+                inverse_operators.append(
+                    kernel_in_forward_basis(inverse_operator, axes)
+                )
         finally:
             self.leadfield = original_leadfield
 
@@ -164,6 +184,26 @@ class SolverELORETA(BaseSolver):
             for inverse_operator in inverse_operators
         ]
         return self
+
+    def _vector_kernel(self, gain, alpha, max_iter, stop_crit):
+        """Iterate the full symmetric eLORETA weight at each dipole."""
+        if alpha <= 0 or max_iter <= 0 or stop_crit <= 0:
+            raise ValueError("alpha, max_iter and stop_crit must be positive")
+        n_channels = gain.shape[0]
+        blocks = gain.reshape(n_channels, -1, 3).transpose(1, 0, 2)
+        prior = np.broadcast_to(np.eye(3), (len(blocks), 3, 3)).copy()
+        regularizer = float(alpha) * np.eye(n_channels)
+        for _ in range(max_iter):
+            weighted = (blocks @ prior).transpose(1, 0, 2).reshape(gain.shape)
+            metric = pinv(weighted @ gain.T + regularizer)
+            updated = inverse_sqrt_blocks(blocks.transpose(0, 2, 1) @ metric @ blocks)
+            change = np.linalg.norm(updated - prior)
+            norm = np.linalg.norm(prior)
+            prior = updated
+            if change <= stop_crit * norm:
+                break
+        weighted = (blocks @ prior).transpose(1, 0, 2).reshape(gain.shape)
+        return weighted.T @ pinv(weighted @ gain.T + regularizer)
 
     def calc_W(self, alpha, max_iter=100, stop_crit=1e-3):
         K = self.leadfield

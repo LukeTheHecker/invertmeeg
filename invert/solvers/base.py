@@ -262,9 +262,9 @@ class BaseSolver:
         self.rgcv_gamma = rgcv_gamma
         self.r1gcv_gamma = r1gcv_gamma
         orientation = str(orientation).lower()
-        if orientation not in {"auto", "fixed", "pca", "free"}:
+        if orientation not in {"auto", "fixed", "pca", "free", "loose"}:
             raise ValueError(
-                "orientation must be one of {'auto','fixed','pca','free'}, "
+                "orientation must be one of {'auto','fixed','pca','free','loose'}, "
                 f"got {orientation!r}"
             )
         self.orientation = orientation
@@ -326,22 +326,19 @@ class BaseSolver:
         # Optional: store the data object used for orientation estimation (PCA mode).
         # Many solvers accept an mne_obj in make_inverse_operator(forward, mne_obj, ...);
         # when provided positionally, it will appear here as args[0].
-        self._orientation_data_obj = None
+        data = kwargs.get(
+            "orientation_data", args[0] if args else kwargs.get("mne_obj")
+        )
+        self._orientation_data_obj = (
+            data
+            if isinstance(data, (mne.Evoked, mne.BaseEpochs, mne.io.BaseRaw))
+            else None
+        )
+        self._orientation_noise_cov = kwargs.get("noise_cov")
         self._orientation_q = None
-        if args:
-            candidate = args[0]
-            if isinstance(
-                candidate,
-                (
-                    mne.Evoked,
-                    mne.EvokedArray,
-                    mne.Epochs,
-                    mne.EpochsArray,
-                    mne.io.BaseRaw,
-                ),
-            ):
-                self._orientation_data_obj = candidate
-
+        self.orientation_directions_ = None
+        self._operator_ch_names = ()
+        self.made_inverse_operator = False
         self.forward = deepcopy(forward)
         # MNE conventions: bad channels should not be used to build inverse operators.
         # If they are kept here but dropped at apply-time, dimensions will mismatch;
@@ -424,6 +421,18 @@ class BaseSolver:
             self.tmin = 0
 
         self.obj_info = mne_obj.info
+
+    @property
+    def output_quantity_(self):
+        """Quantity returned by the scalar application API for the fitted orientation."""
+        mode = self.effective_orientation_
+        if getattr(self, "POWER_OUTPUT", False):
+            return "band_power"
+        if mode in {"free", "loose"}:
+            return "vector_magnitude"
+        if self.SUPPORTS_VECTOR_ORIENTATION:
+            return "signed_time_course"
+        return "scalar"
 
     def apply_inverse_operator(self, mne_obj) -> mne.SourceEstimate:
         """Apply the inverse operator
@@ -688,6 +697,8 @@ class BaseSolver:
             raise TypeError(msg)
 
         cov_mat = np.asarray(noise_cov["data"], dtype=float)
+        if cov_mat.ndim == 1 and noise_cov.get("diag"):
+            cov_mat = np.diag(cov_mat)
         cov_names = list(noise_cov.get("names", noise_cov.get("ch_names", [])))
         if cov_mat.ndim != 2 or cov_mat.shape[0] != cov_mat.shape[1]:
             msg = f"noise_cov must be a square 2D array, got shape {cov_mat.shape}"
@@ -1116,6 +1127,23 @@ class BaseSolver:
             n_chans=len(ch_names),
         )
 
+    @classmethod
+    def _whitener_for_channels(
+        cls, covariance, projector, info, *, rank_tol=1e-12, eps=1e-15
+    ):
+        if len(set(info.get_channel_types())) == 1:
+            return cls.compute_sensor_whitener_robust(
+                covariance, projector=projector, rank_tol=rank_tol, eps=eps
+            )
+        # Standardize after projection so rank selection is independent of EEG/MEG units.
+        projected = projector @ covariance @ projector.T
+        scale = np.sqrt(np.maximum(np.diag(projected), 0.0))
+        scale[scale == 0] = 1.0
+        white = cls.compute_sensor_whitener(
+            projected / scale[:, None] / scale[None, :], rank_tol=rank_tol, eps=eps
+        )
+        return white / scale, "projected"
+
     @staticmethod
     def compute_sensor_whitener(
         noise_cov: np.ndarray,
@@ -1401,6 +1429,8 @@ class BaseSolver:
         n_sources = int(G.shape[1])
         noise_cov_mat: np.ndarray | None = None
 
+        if noise_cov is None and getattr(self, "effective_orientation_", None) == "pca":
+            noise_cov = self._orientation_noise_cov
         if noise_cov is not None:
             noise_cov_mat, noise_cov_ch_names = self.coerce_noise_cov(noise_cov)
             alignment = self.align_channel_sets(
@@ -1449,9 +1479,10 @@ class BaseSolver:
                 raise ValueError(msg)
             noise_cov_mat = 0.5 * (noise_cov_mat + noise_cov_mat.T)
 
-            W, whitener_mode = self.compute_sensor_whitener_robust(
+            W, whitener_mode = self._whitener_for_channels(
                 noise_cov_mat,
-                projector=P,
+                P,
+                self.forward["info"],
                 rank_tol=rank_tol,
                 eps=eps,
             )
@@ -2196,201 +2227,181 @@ class BaseSolver:
         Return
         ------
         """
-        orientation = str(getattr(self, "orientation", "auto")).lower()
-        if orientation not in {"auto", "fixed", "pca", "free"}:
-            raise ValueError(
-                "orientation must be one of {'auto','fixed','pca','free'}, "
-                f"got {orientation!r}"
+        source_types = [s["type"] for s in self.forward["src"]]
+        surface = all(t == "surf" for t in source_types)
+        free_input = self.forward["source_ori"] == FIFF.FIFFV_MNE_FREE_ORI
+        mode = self.orientation
+        if mode == "auto":
+            if not free_input:
+                mode = "fixed"
+            elif surface:
+                mode = getattr(self, "DEFAULT_SURFACE_ORIENTATION", "fixed")
+            else:
+                mode = "free" if self.SUPPORTS_VECTOR_ORIENTATION else "pca"
+        gain = self.forward["sol"]["data"]
+        if (
+            mode == "loose"
+            and getattr(self, "SUPPORTS_LOOSE_ORIENTATION", False)
+            and surface
+        ):
+            surface_loose = (
+                self.loose.get("surface")
+                if isinstance(self.loose, dict) and set(self.loose) == {"surface"}
+                else self.loose
             )
-
-        self._orientation_q = None
-        solver_label = getattr(self, "name", self.__class__.__name__)
-
-        src_types = [str(s.get("type", "")) for s in self.forward["src"]]
-        has_volume_like = any(t in ("vol", "discrete") for t in src_types)
-        is_surface = len(src_types) == 2 and all(t == "surf" for t in src_types)
-
-        leadfield: np.ndarray | None = None
-
-        if self.forward["source_ori"] == FIFF.FIFFV_MNE_FREE_ORI:
-            if orientation in {"auto", "fixed"}:
-                if has_volume_like:
-                    if orientation == "fixed":
-                        raise ValueError(
-                            "orientation='fixed' is only supported for surface source spaces. "
-                            "Use orientation='pca' (data-driven) or orientation='auto'."
-                        )
-                    # Volume/discrete source space: free orientation not meaningful
-                    # for most solvers.  Check whether this solver can handle it.
-                    supports_vector = bool(
-                        getattr(self, "SUPPORTS_VECTOR_ORIENTATION", False)
-                    )
-                    if supports_vector:
-                        # Solver handles free orientation natively.
-                        self._free_orientation = True
-                        self._n_orient = 3
-                    elif self._orientation_data_obj is not None:
-                        # Auto PCA reduction: project 3-component leadfield to
-                        # scalar using data-driven orientation estimates.
-                        logger.info(
-                            "%s orientation=auto + volume source: "
-                            "auto PCA reduction (free→scalar).",
-                            solver_label,
-                        )
-                        Y = self.unpack_data_obj(self._orientation_data_obj)
-                        kept_ch_names = list(
-                            getattr(self, "_last_data_ch_names", ()) or []
-                        )
-                        if kept_ch_names:
-                            self.forward = self.forward.pick_channels(
-                                kept_ch_names, ordered=True
-                            )
-                        G_free = np.asarray(self.forward["sol"]["data"], dtype=float)
-                        q = estimate_orientation_pca(
-                            G_free,
-                            Y,
-                            reg=float(self.orientation_pca_reg),
-                            deterministic_sign=bool(
-                                self.orientation_pca_deterministic_sign
-                            ),
-                        )
-                        self._orientation_q = q
-                        leadfield = reduce_free_to_scalar(G_free, q)
-                        self._free_orientation = False
-                        self._n_orient = 1
-                    else:
-                        # No data available — keep free and hope for the best.
-                        import warnings
-
-                        warnings.warn(
-                            f"{solver_label}: volume source space with "
-                            "orientation='auto' but no data for PCA reduction. "
-                            "Keeping free orientation; solver may fail.",
-                            stacklevel=2,
-                        )
-                        self._free_orientation = True
-                        self._n_orient = 3
-                else:
-                    # Surface source space: convert to fixed (cortical normal).
-                    self.forward = mne.convert_forward_solution(
-                        self.forward,
-                        surf_ori=True,
-                        force_fixed=True,
-                        use_cps=True,
-                        verbose=0,
-                    )
-                    self._free_orientation = False
-                    self._n_orient = 1
-
-            elif orientation == "pca":
-                if self._orientation_data_obj is None:
-                    raise ValueError(
-                        "orientation='pca' requires passing an MNE data object to "
-                        "make_inverse_operator(forward, mne_obj, ...)."
-                    )
-                logger.info(
-                    "%s orientation: using PCA reduction (free->scalar).", solver_label
-                )
-                # Extract data using the same preprocessing/picking pipeline.
-                Y = self.unpack_data_obj(self._orientation_data_obj)
-                kept_ch_names = list(getattr(self, "_last_data_ch_names", ()) or [])
-                if kept_ch_names:
-                    # Pick forward channels to match the PCA data channels.
-                    self.forward = self.forward.pick_channels(
-                        kept_ch_names, ordered=True
-                    )
-
-                G_free = np.asarray(self.forward["sol"]["data"], dtype=float)
-                q = estimate_orientation_pca(
-                    G_free,
-                    Y,
-                    reg=float(self.orientation_pca_reg),
-                    deterministic_sign=bool(self.orientation_pca_deterministic_sign),
-                )
-                self._orientation_q = q
-                leadfield = reduce_free_to_scalar(G_free, q)
-                self._free_orientation = False
-                self._n_orient = 1
-
-            else:  # orientation == "free"
-                supports_vector = bool(
-                    getattr(self, "SUPPORTS_VECTOR_ORIENTATION", False)
-                )
-                if not supports_vector:
-                    # Surface forwards can be converted to a fixed (cortical-normal)
-                    # orientation; use that as a pragmatic fallback so solvers that
-                    # require scalar leadfields (some beamformers) can still run.
-                    # Volume/discrete forwards have no such canonical fixed-orientation.
-                    if not (
-                        is_surface and bool(getattr(self, "_is_beamformer", False))
-                    ):
-                        solver_label = getattr(self, "name", self.__class__.__name__)
-                        supported = ["auto", "fixed", "pca"]
-                        raise ValueError(
-                            f"{solver_label} does not support orientation='free'. "
-                            f"Supported: {supported}."
-                        )
-                    logger.info(
-                        "%s orientation='free' requested but solver does not support "
-                        "vector leadfields; using surface fixed orientation instead.",
-                        solver_label,
-                    )
-                    self.forward = mne.convert_forward_solution(
-                        self.forward,
-                        surf_ori=True,
-                        force_fixed=True,
-                        use_cps=True,
-                        verbose=0,
-                    )
-                    self._free_orientation = False
-                    self._n_orient = 1
-                    # leadfield will be pulled from forward["sol"]["data"] below.
-                else:
-                    if is_surface:
-                        self.forward = ensure_surface_free_surf_ori(self.forward)
-                    self._free_orientation = True
-                    self._n_orient = 3
-                    logger.info(
-                        "%s orientation: using true free orientation (3-component).",
-                        solver_label,
-                    )
-        else:
-            if orientation == "free":
+            if surface_loose == 0:
+                mode = "fixed"
+        if mode == "fixed" and free_input:
+            if not surface:
                 raise ValueError(
-                    "orientation='free' requires a forward model with source_ori=FREE."
+                    "orientation='fixed' requires a cortical surface normal"
                 )
-            self._free_orientation = False
-            self._n_orient = 1
-
-        if leadfield is None:
-            leadfield = np.asarray(self.forward["sol"]["data"], dtype=float)
-
+            self.forward = mne.convert_forward_solution(
+                self.forward,
+                surf_ori=True,
+                force_fixed=True,
+                use_cps=True,
+                verbose=False,
+            )
+            gain = self.forward["sol"]["data"]
+        elif mode in {"free", "pca", "loose"}:
+            if not free_input:
+                raise ValueError(
+                    f"orientation={mode!r} requires a free-orientation forward"
+                )
+            if mode == "pca":
+                gain = self._fit_pca_gain()
+            else:
+                if not self.SUPPORTS_VECTOR_ORIENTATION:
+                    raise ValueError(
+                        f"{self.name} does not support orientation={mode!r}. Use PCA with fit data."
+                    )
+                if mode == "loose" and not getattr(
+                    self, "SUPPORTS_LOOSE_ORIENTATION", False
+                ):
+                    raise ValueError(
+                        f"{self.name} does not support a loose orientation prior"
+                    )
+                if mode == "loose" and any(t == "surf" for t in source_types):
+                    self.forward = mne.convert_forward_solution(
+                        self.forward, surf_ori=True, force_fixed=False, verbose=False
+                    )
+                elif surface:
+                    self.forward = ensure_surface_free_surf_ori(self.forward)
+                gain = self.forward["sol"]["data"]
+        self.effective_orientation_ = mode
+        self._free_orientation = mode in {"free", "loose"}
+        self._n_orient = 3 if self._free_orientation else 1
+        leadfield = gain
         # Always copy: several solvers modify leadfield in-place.
         self.leadfield = np.array(leadfield, dtype=float, copy=True)
 
         if self.common_average_reference:
-            n = self.leadfield.shape[0]
-            H = np.eye(n) - np.ones((n, n)) / n
-            self.leadfield = H @ self.leadfield
+            eeg = mne.pick_types(self.forward["info"], meg=False, eeg=True, exclude=[])
+            if len(eeg):
+                self.leadfield[eeg] -= self.leadfield[eeg].mean(axis=0)
 
         # Depth weighting is now opt-in per solver instead of globally applied.
         if self.prep_leadfield and self.use_depth_weighting:
-            self.leadfield, self.depth_weights = self.depth_weight_fixed(
-                self.leadfield, degree=self.depth_weighting
-            )
+            if self._free_orientation:
+                blocks = self.leadfield.reshape(len(self.leadfield), -1, 3)
+                norm = np.linalg.norm(blocks, axis=(0, 2)) ** self.depth_weighting
+                self.depth_weights = np.repeat(np.where(norm > 0, norm, 1.0), 3)
+                self.leadfield /= self.depth_weights
+            else:
+                self.leadfield, self.depth_weights = self.depth_weight_fixed(
+                    self.leadfield, degree=self.depth_weighting
+                )
         else:
             self.depth_weights = None
 
-        # Final orientation summary at INFO level.
-        eff = "free" if getattr(self, "_free_orientation", False) else "scalar"
         logger.info(
-            "%s orientation: requested=%s effective=%s n_orient=%d src_types=%s",
-            solver_label,
-            orientation,
-            eff,
-            int(getattr(self, "_n_orient", 1)),
-            src_types,
+            "Orientation requested=%s effective=%s components=%d",
+            self.orientation,
+            mode,
+            self._n_orient,
         )
+
+    def _fit_pca_gain(self):
+        """Estimate one direction per site in a common sensor/noise metric."""
+        obj = self._orientation_data_obj
+        if obj is None:
+            raise ValueError(
+                "orientation='pca' requires fit data in make_inverse_operator"
+            )
+        obj = self.prep_data(obj.copy())
+        cov = self._orientation_noise_cov
+        missing = set(obj.info["bads"])
+        if cov is not None:
+            missing.update(cov["bads"])
+        names = [
+            name
+            for name in self.forward.ch_names
+            if name in obj.ch_names
+            and name not in missing
+            and (cov is None or name in cov.ch_names)
+        ]
+        if len(names) < 2:
+            raise ValueError(
+                "PCA orientation requires at least two shared good channels"
+            )
+        obj.pick(names).reorder_channels(names)
+        self.forward = self.forward.pick_channels(names, ordered=True)
+        data = obj.get_data()
+        if data.ndim == 3:
+            data = data.transpose(1, 0, 2).reshape(len(names), -1)
+        gain = self.forward["sol"]["data"]
+        transform = self._projector_for_channels(names, obj.info)
+        if cov is None and len(set(obj.get_channel_types())) > 1:
+            cov = mne.make_ad_hoc_cov(obj.info, verbose=False)
+            self._orientation_noise_cov = cov
+        if cov is not None:
+            C, cov_names = self.coerce_noise_cov(cov)
+            C = self.reorder_covariance_to_channels(C, cov_names, names)
+            whitener, _ = self._whitener_for_channels(
+                C, transform, self.forward["info"]
+            )
+            if not len(whitener):
+                raise ValueError("PCA noise covariance has zero observable rank")
+            transform = whitener @ transform
+        self._orientation_q = estimate_orientation_pca(
+            transform @ gain,
+            transform @ data,
+            reg=self.orientation_pca_reg,
+            deterministic_sign=self.orientation_pca_deterministic_sign,
+        )
+        axes = self.forward["source_nn"].reshape(-1, 3, 3)
+        self.orientation_directions_ = np.einsum(
+            "ni,nij->nj", self._orientation_q, axes
+        )
+        if self.orientation_pca_deterministic_sign:
+            sign_coordinates = self.orientation_directions_
+            if self.forward["src"].kind == "surface":
+                # Preserve the cortical tangent/tangent/normal sign convention even
+                # when the input leadfield uses a different set of local axes.
+                cortical_axes = mne.convert_forward_solution(
+                    self.forward, surf_ori=True, force_fixed=False, verbose=False
+                )["source_nn"].reshape(-1, 3, 3)
+                sign_coordinates = np.einsum(
+                    "nij,nj->ni", cortical_axes, sign_coordinates
+                )
+            pivots = np.abs(sign_coordinates).argmax(axis=1)
+            flips = np.sign(sign_coordinates[np.arange(len(pivots)), pivots])[:, None]
+            self.orientation_directions_ *= flips
+            self._orientation_q *= flips
+        reduced = reduce_free_to_scalar(gain, self._orientation_q)
+        # Downstream delegates and neural training simulators consume the fitted forward.
+        # Keep its physical dipoles and gain columns aligned with the scalar inverse.
+        self.forward["source_nn"] = self.orientation_directions_.copy()
+        self.forward["source_ori"] = self.forward["_orig_source_ori"] = (
+            FIFF.FIFFV_MNE_FIXED_ORI
+        )
+        self.forward["sol"]["data"] = reduced
+        self.forward["sol"]["ncol"] = reduced.shape[1]
+        self.forward["_orig_sol"] = reduced.copy()
+        self.forward["surf_ori"] = True
+        self.forward["sol_grad"] = self.forward["_orig_sol_grad"] = None
+        return reduced
 
     @staticmethod
     def depth_weight_fixed(L, degree=0.8, ref="median", eps=1e-12):
@@ -2589,7 +2600,7 @@ class BaseSolver:
         subject_info = self.obj_info.get("subject_info")
         if isinstance(subject_info, dict) and "his_id" in subject_info:
             return subject_info["his_id"]
-        return "fsaverage"
+        return None
 
     def source_to_object(
         self, source_mat: npt.NDArray[np.floating]
@@ -2637,7 +2648,10 @@ class BaseSolver:
             else:
                 source_mat = np.linalg.norm(source_mat.reshape(n_src, n_orient), axis=1)
 
-        # Convert source to an MNE STC object matching the source-space type.
+        return self._scalar_source_estimate(source_mat)
+
+    def _scalar_source_estimate(self, source_mat):
+        """Wrap one value per location, including power and signed scalar estimates."""
         source_model = self.forward["src"]
         vertices = [np.asarray(s["vertno"]) for s in source_model]
         src_types = [str(s.get("type", "")) for s in source_model]
@@ -2655,7 +2669,7 @@ class BaseSolver:
                 subject=subject,
                 verbose=self.verbose,
             )
-        elif len(vertices) == 1 and src_types[0] in {"vol", "discrete"}:
+        elif all(t in {"vol", "discrete"} for t in src_types):
             stc = mne.VolSourceEstimate(
                 source_mat,
                 vertices,
@@ -2736,7 +2750,7 @@ class BaseSolver:
                 subject=subject,
                 verbose=self.verbose,
             )
-        if len(vertices) == 1 and src_types[0] in {"vol", "discrete"}:
+        if all(t in {"vol", "discrete"} for t in src_types):
             return mne.VolVectorSourceEstimate(
                 vec,
                 vertices,

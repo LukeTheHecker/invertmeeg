@@ -97,7 +97,9 @@ class SolverTotalVariation(BaseSolver):
         noise_cov: mne.Covariance | None = None,
         **kwargs: Any,
     ):
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         self.prepare_whitened_forward(noise_cov)
 
         adjacency = build_source_adjacency(self.forward["src"], verbose=0).tocoo()

@@ -4,6 +4,11 @@ import mne
 import numpy as np
 
 from ..base import BaseSolver, InverseOperator, SolverMeta
+from ..orientation import (
+    gain_in_weight_basis,
+    kernel_in_forward_basis,
+    validate_vector_weights,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,9 +46,11 @@ class SolverWMNE(BaseSolver):
         use_noise_whitener: bool = True,
         rank_tol: float = 1e-12,
         eps: float = 1e-15,
+        vector_weights="cartesian",
         **kwargs,
     ):
         self.name = name
+        self.vector_weights = validate_vector_weights(vector_weights)
         self.use_noise_whitener = bool(use_noise_whitener)
         self.rank_tol = float(rank_tol)
         self.eps = float(eps)
@@ -75,7 +82,9 @@ class SolverWMNE(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         if noise_cov is not None:
             self.coerce_noise_cov(noise_cov)
 
@@ -92,13 +101,21 @@ class SolverWMNE(BaseSolver):
         if wf.whitener_mode not in ("projected", "none"):
             logger.warning("wMNE whitener fallback used: %s", wf.whitener_mode)
 
-        leadfield = wf.G_white
+        leadfield, axes = gain_in_weight_basis(
+            wf.G_white, self.forward, self.vector_weights
+        )
+        group_size = self._n_orient if self.vector_weights == "block" else 1
         sensor_transform = wf.sensor_transform
 
-        col_norms = np.linalg.norm(leadfield, axis=0) ** float(self.depth_weighting)
+        col_norms = np.repeat(
+            np.linalg.norm(
+                leadfield.reshape(leadfield.shape[0], -1, group_size), axis=(0, 2)
+            ),
+            group_size,
+        ) ** float(self.depth_weighting)
         col_norms = np.maximum(col_norms, self.eps)
-        WTW = np.diag(1.0 / (col_norms**2))
-        LWTWL = leadfield @ WTW @ leadfield.T
+        weights = 1.0 / (col_norms**2)
+        LWTWL = (leadfield * weights) @ leadfield.T
         n_eff = int(leadfield.shape[0])
 
         # Alpha must be scaled relative to LWTWL (the matrix being regularized),
@@ -108,12 +125,14 @@ class SolverWMNE(BaseSolver):
         inverse_operators = []
         for alpha in self.alphas:
             inverse_operator = (
-                WTW
-                @ np.linalg.solve(
+                weights[:, None]
+                * np.linalg.solve(
                     LWTWL + float(alpha) * np.identity(n_eff), leadfield
                 ).T
             )
-            inverse_operators.append(inverse_operator @ sensor_transform)
+            inverse_operators.append(
+                kernel_in_forward_basis(inverse_operator, axes) @ sensor_transform
+            )
 
         self.inverse_operators = [
             InverseOperator(inverse_operator, self.name)

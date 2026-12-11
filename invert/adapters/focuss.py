@@ -1,7 +1,8 @@
 import logging
 
-import mne
 import numpy as np
+
+from invert.util.source_adjacency import build_source_adjacency
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,7 @@ def s_focuss(stc, evoked, forward, alpha=0.01, percentile=0.01, max_iter=10, ver
     """
 
     leadfield = forward["sol"]["data"]
-    adjacency = mne.spatial_src_adjacency(forward["src"], verbose=verbose)
+    adjacency = build_source_adjacency(forward["src"], verbose=verbose)
     adjacency = (
         adjacency.toarray() if hasattr(adjacency, "toarray") else np.asarray(adjacency)
     )

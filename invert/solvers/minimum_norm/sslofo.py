@@ -135,7 +135,9 @@ class SolverSSLOFO(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         self.prepare_whitened_forward(noise_cov)
 
         # Get adjacency matrix for smoothing operations

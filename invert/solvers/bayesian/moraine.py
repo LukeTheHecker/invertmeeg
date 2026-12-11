@@ -199,6 +199,12 @@ class _PatchEvidence:
                         changed = True
                 if not changed:
                     break
+        # A coordinate update can make another selected patch unobservable.
+        # Remove aliases before forming a conditional posterior on that support.
+        for j in reversed(range(len(active))):
+            scores = self.scan(active[:j] + active[j + 1 :], limit)[0]
+            if not np.isfinite(scores[active[j]]):
+                active.pop(j)
         return active
 
     def support_score(self, active, penalty):
@@ -335,7 +341,9 @@ class SolverMoraine(BaseSolver):
         self._penalty = 2.6 if alpha == "auto" else 2.6 * float(alpha)
         if not np.isfinite(self._penalty) or self._penalty < 0:
             raise ValueError("alpha must be 'auto' or a finite non-negative number.")
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         self._white = self.prepare_whitened_forward(noise_cov)
         self._atoms, smooth = _dictionary(build_source_adjacency(self.forward["src"]))
         gain = self._white.G_white.T

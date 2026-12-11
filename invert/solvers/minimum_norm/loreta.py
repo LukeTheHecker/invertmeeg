@@ -97,7 +97,9 @@ class SolverLORETA(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         if noise_cov is not None:
             self.coerce_noise_cov(noise_cov)
 

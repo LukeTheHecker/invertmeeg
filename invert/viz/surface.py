@@ -33,6 +33,9 @@ def _build_mesh(stc, src, time_idx=0):
     for i, hemi in enumerate(src):
         rr = hemi["rr"] * 1e3  # metres -> mm
         tris = hemi["use_tris"]
+        if tris is None:
+            raise ValueError("Surface plotting requires a cortical triangle mesh")
+        tris = np.searchsorted(hemi["vertno"], tris)
         n_faces = len(tris)
         faces = np.column_stack([np.full(n_faces, 3), tris]).ravel()
 
@@ -114,6 +117,8 @@ def plot_surface(
         views = ["lateral", "medial", "dorsal"]
 
     # Select time point
+    if stc.data.ndim == 3:
+        stc = stc.magnitude()
     data = stc.data
     if data.ndim == 2 and data.shape[1] > 1:
         if time_idx is None:

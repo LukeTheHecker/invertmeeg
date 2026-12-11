@@ -117,7 +117,9 @@ class SolverDSPM(BaseSolver):
         if "depth" in kwargs:
             self.depth = float(kwargs.pop("depth"))
 
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
 
         if self.use_noise_whitener:
             # If no covariance is provided, do not silently project; behave like

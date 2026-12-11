@@ -27,6 +27,9 @@ class SolverDICS(BaseBeamformer):
         neural interactions in the human brain. PNAS, 98(2), 694-699.
     """
 
+    SUPPORTS_VECTOR_ORIENTATION = True
+    POWER_OUTPUT = True
+
     meta = SolverMeta(
         slug="dics",
         full_name="Dynamic Imaging of Coherent Sources",
@@ -120,7 +123,9 @@ class SolverDICS(BaseBeamformer):
         self.fmin = float(fmin)
         self.fmax = float(fmax)
 
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
 
         data = self.unpack_data_obj(mne_obj)
@@ -155,6 +160,14 @@ class SolverDICS(BaseBeamformer):
             csd_inv = self.robust_inverse(csd_reg)
 
             upper = csd_inv @ leadfield
+            if self._n_orient == 3:
+                W = self.block_filter(leadfield, upper, upper)
+                # The trace of the local three-component CSD is basis invariant.
+                power = np.real(np.sum(W.conj() * (self.csd @ W), axis=0))
+                self.source_powers.append(
+                    np.maximum(power.reshape(-1, 3).sum(axis=1), 0)
+                )
+                continue
             denom = np.sum(np.conjugate(leadfield) * upper, axis=0)
             denom = np.where(np.abs(denom) < 1e-15, 1e-15, denom)
             W = upper / denom
@@ -163,6 +176,11 @@ class SolverDICS(BaseBeamformer):
             self.source_powers.append(power.astype(np.float64))
 
         return self
+
+    def apply_inverse_operator_vector(self, mne_obj):
+        raise ValueError(
+            "DICS returns scalar band power. Use apply_inverse_operator()."
+        )
 
     def apply_inverse_operator(self, mne_obj):  # type: ignore[override]
         if not self.source_powers:
@@ -181,4 +199,4 @@ class SolverDICS(BaseBeamformer):
 
         power = self.source_powers[int(np.clip(idx, 0, len(self.source_powers) - 1))]
         source_mat = np.tile(power[:, None], (1, n_time))
-        return self.source_to_object(source_mat)
+        return self._scalar_source_estimate(source_mat)

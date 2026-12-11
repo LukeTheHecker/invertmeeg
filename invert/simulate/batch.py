@@ -32,6 +32,12 @@ class SimulationBatch:
     y_patches: np.ndarray | None = None
     """Patch-only source activity (mixture mode), or ``None``."""
 
+    source_directions: np.ndarray | None = None
+    """Physical Cartesian directions (batch, locations, 3) for free forwards.
+
+    Multiply by signed `y` to recover the simulated vector time courses.
+    """
+
     # ------------------------------------------------------------------
     # Backward-compatible iteration  (``x, y, info, yp = batch``)
     # ------------------------------------------------------------------

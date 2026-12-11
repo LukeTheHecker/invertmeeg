@@ -105,7 +105,9 @@ class SolverReciPSIICOSPlain(BaseBeamformer):
         self : object
             Returns itself for convenience
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         data = self.unpack_data_obj(mne_obj)
 
         # 1) Whiten leadfield and data via standard pipeline (SSP + noise whitening)

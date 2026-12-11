@@ -100,7 +100,9 @@ class SolverOmniChampagne(BaseSolver):
         noise_cov: mne.Covariance | None = None,
         **kwargs,
     ):
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         data = self.unpack_data_obj(mne_obj)
         data = wf.sensor_transform @ data
@@ -182,17 +184,12 @@ class SolverOmniChampagne(BaseSolver):
             return np.eye(n_dipoles)
 
         I = np.eye(n_dipoles)
-        if self.adjacency_type == "spatial":
-            adjacency = build_source_adjacency(
-                self.forward["src"],
-                adjacency_type="spatial",
-                adjacency_distance=self.adjacency_distance,
-                verbose=0,
-            )
-        else:
-            adjacency = mne.spatial_dist_adjacency(
-                self.forward["src"], self.adjacency_distance, verbose=None
-            )
+        adjacency = build_source_adjacency(
+            self.forward["src"],
+            adjacency_type=self.adjacency_type,
+            adjacency_distance=self.adjacency_distance,
+            verbose=0,
+        )
         adjacency = csr_matrix(adjacency)
         G = csr_matrix(I - self.diffusion_parameter * laplacian(adjacency))
 

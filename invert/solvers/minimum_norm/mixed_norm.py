@@ -49,7 +49,7 @@ class _MixedNormBase(BaseSolver):
         self.regularization_ = 0.2 if alpha == "auto" else float(alpha)
         self._validate_alpha(self.regularization_)
         super().make_inverse_operator(
-            forward, *args, alpha=self.regularization_, **kwargs
+            forward, *args, alpha=self.regularization_, noise_cov=noise_cov, **kwargs
         )
         self.prepare_whitened_forward(noise_cov)
         self.inverse_operators = []  # These are data-dependent nonlinear solves.

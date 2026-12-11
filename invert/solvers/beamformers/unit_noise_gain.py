@@ -15,6 +15,8 @@ class SolverUnitNoiseGain(BaseBeamformer):
     [1]
     """
 
+    SUPPORTS_VECTOR_ORIENTATION = True
+
     meta = SolverMeta(
         slug="unit_noise_gain",
         full_name="Unit-Noise-Gain Beamformer",
@@ -61,7 +63,9 @@ class SolverUnitNoiseGain(BaseBeamformer):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         data = self.unpack_data_obj(mne_obj)
 
         wf = self.prepare_whitened_forward(noise_cov)
@@ -93,6 +97,13 @@ class SolverUnitNoiseGain(BaseBeamformer):
         inverse_operators = []
         for cov_mat in cov_mats:
             C_inv = self.robust_inverse(cov_mat)
+            if self._n_orient == 3:
+                U = C_inv @ leadfield
+                W = self.block_filter(
+                    leadfield, U, C_inv @ U, sqrt=True, noise_normalize=weight_norm
+                )
+                inverse_operators.append(W.T @ wf.sensor_transform)
+                continue
             C_inv_sq = C_inv @ C_inv
             leadfield_C_inv_sq = leadfield.T @ C_inv_sq
 

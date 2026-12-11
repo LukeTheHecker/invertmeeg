@@ -18,7 +18,8 @@ import seaborn as sns
 from ..invert import Solver
 from ..models.priors import PriorEnum
 from ..simulate import SimulationGenerator
-from ..util.util import pos_from_forward
+from ..util.source_adjacency import build_source_adjacency
+from ..util.util import pos_from_forward_info
 from .evaluate import eval_emd, eval_mean_localization_error
 
 if TYPE_CHECKING:
@@ -88,8 +89,10 @@ class Evaluation:
 
         # Extract forward model info
         self.leadfield = forward["sol"]["data"]
-        self.pos = pos_from_forward(forward)
-        self.adjacency = mne.spatial_src_adjacency(forward["src"], verbose=0)
+        positions_m, _ = pos_from_forward_info(forward)
+        self.pos = 1000 * positions_m
+
+        self.adjacency = build_source_adjacency(forward["src"], verbose=0)
 
         # Pre-compute distance matrix (used in metrics)
         from scipy.spatial.distance import cdist
@@ -359,9 +362,15 @@ class Evaluation:
                             )
                             emd_values.append(timepoint_metrics["emd"])
 
-                        # Calculate temporal correlation out of the loop
-                        # Because all time points need to be evaluated
-                        temporal_corr = self.eval_temporal_correlation(y_true, y_pred)
+                        quantity = getattr(solver, "output_quantity_", None)
+                        temporal_truth = (
+                            np.abs(y_true) if quantity == "vector_magnitude" else y_true
+                        )
+                        temporal_corr = (
+                            np.nan
+                            if quantity == "band_power"
+                            else self.eval_temporal_correlation(temporal_truth, y_pred)
+                        )
 
                         # Average the metrics across timepoints
                         metrics = {
@@ -576,8 +585,8 @@ class Evaluation:
             # Use pre-computed distance matrix
             # Calculate MLE following auto_inverse.py pattern
             mle = eval_mean_localization_error(
-                source_true[:, np.newaxis],
-                source_pred[:, np.newaxis],
+                source_true,
+                source_pred,
                 self.adjacency,
                 self.adjacency,
                 self.pos,

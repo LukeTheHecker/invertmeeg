@@ -14,15 +14,17 @@ logger = logging.getLogger(__name__)
 class SolverECD(BaseSolver):
     """Equivalent Current Dipole (ECD) fitting on a discretized source grid.
 
-    This solver performs a grid-search over the fixed-orientation source space
+    This solver performs a grid-search over the candidate source locations
     provided by the forward model and selects the location with the highest
     goodness-of-fit (least-squares projection of the data).
 
     Notes
     -----
-    - The forward model is converted to fixed orientation by BaseSolver.
+    - Free orientation fits the observable moment components jointly at each site.
     - The returned estimate is sparse (one non-zero vertex).
     """
+
+    SUPPORTS_VECTOR_ORIENTATION = True
 
     meta = SolverMeta(
         acronym="ECD",
@@ -54,7 +56,9 @@ class SolverECD(BaseSolver):
         tmax: float | None = None,
         **kwargs: Any,
     ):
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
 
         data = self.unpack_data_obj(mne_obj)
@@ -71,22 +75,22 @@ class SolverECD(BaseSolver):
             stop = int(np.clip(stop, start + 1, data.shape[1]))
             data = data[:, start:stop]
 
-        leadfield = self.leadfield
-        n_chans, n_dipoles = leadfield.shape
-
-        norms = np.sum(leadfield * leadfield, axis=0)
-        norms = np.where(norms <= 0, 1e-15, norms)
-
-        proj = leadfield.T @ data  # (n_dipoles, n_times)
-        explained = np.sum(proj * proj, axis=1) / norms
-        total_energy = float(np.sum(data * data))
-        total_energy = max(total_energy, 1e-15)
-
-        gof = explained / total_energy
-        best = int(np.argmax(gof))
-
-        kernel = np.zeros((n_dipoles, n_chans), dtype=np.float64)
-        kernel[best, :] = leadfield[:, best] / norms[best]
+        leadfield = wf.G_white
+        n_chans, n_columns = leadfield.shape
+        blocks = leadfield.reshape(n_chans, -1, self._n_orient).transpose(1, 0, 2)
+        u, sig, vt = np.linalg.svd(blocks, full_matrices=False)
+        observable = sig > sig[:, :1] * 1e-10
+        projected = (u.transpose(0, 2, 1) @ data) * observable[:, :, None]
+        energy = np.sum(projected**2, axis=(1, 2))
+        best = int(energy.argmax())
+        total_energy = np.sum(data**2)
+        gof = energy / total_energy if total_energy else np.zeros_like(energy)
+        inverse_sig = np.divide(
+            1, sig[best], out=np.zeros_like(sig[best]), where=observable[best]
+        )
+        kernel = np.zeros((n_columns, n_chans))
+        start = best * self._n_orient
+        kernel[start : start + self._n_orient] = (vt[best].T * inverse_sig) @ u[best].T
 
         self.dipole_index = best
         self.gof = float(gof[best])

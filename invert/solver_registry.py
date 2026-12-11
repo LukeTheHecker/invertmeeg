@@ -917,6 +917,41 @@ def get_solver_class(name_or_alias: str):
     return getattr(mod, spec.class_name)
 
 
+def get_orientation_capabilities(name_or_alias: str) -> dict[str, Any]:
+    """Describe orientation options through the public factory, including optional solvers."""
+    spec = get_solver_spec(name_or_alias)
+    # Optional learned solvers use scalar training targets. Keep discovery dependency-free for them.
+    cls = (
+        None
+        if spec.requires and not is_solver_available(spec)
+        else get_solver_class(spec.solver_id)
+    )
+    native = bool(getattr(cls, "SUPPORTS_VECTOR_ORIENTATION", False))
+    loose = bool(getattr(cls, "SUPPORTS_LOOSE_ORIENTATION", False))
+    modes = (
+        ["fixed", "pca"] + (["free"] if native else []) + (["loose"] if loose else [])
+    )
+    if spec.solver_id == "dics":
+        output = "band_power"
+    elif spec.solver_id == "lcmv":
+        output = "optimal_signed_or_vector"
+    else:
+        output = "vector_or_magnitude" if native else "scalar"
+    kinds = ("surface", "discrete", "volume", "mixed")
+    spatial_modes = {
+        kind: [mode for mode in modes if mode != "fixed" or kind == "surface"]
+        for kind in kinds
+    }
+    return dict(
+        modes=modes,
+        modes_on_free_forward=spatial_modes,
+        free_output=output if native else None,
+        pca_requires_data=True,
+        default_free_surface=getattr(cls, "DEFAULT_SURFACE_ORIENTATION", "fixed"),
+        available=is_solver_available(spec),
+    )
+
+
 def create_solver(name_or_alias: str = "mne", **kwargs: Any):
     """Create a solver instance by canonical id or alias."""
     spec = get_solver_spec(name_or_alias)

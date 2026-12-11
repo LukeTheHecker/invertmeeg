@@ -2,6 +2,11 @@ import mne
 import numpy as np
 
 from ..base import BaseSolver, InverseOperator, SolverMeta
+from ..orientation import (
+    gain_in_weight_basis,
+    kernel_in_forward_basis,
+    validate_vector_weights,
+)
 
 
 class SolverEPIFOCUS(BaseSolver):
@@ -35,8 +40,11 @@ class SolverEPIFOCUS(BaseSolver):
     )
     SUPPORTS_VECTOR_ORIENTATION: bool = True
 
-    def __init__(self, name="EPIFOCUS", eps=1e-15, **kwargs):
+    def __init__(
+        self, name="EPIFOCUS", eps=1e-15, vector_weights="cartesian", **kwargs
+    ):
         self.name = name
+        self.vector_weights = validate_vector_weights(vector_weights)
         self.eps = float(eps)
         return super().__init__(**kwargs)
 
@@ -61,14 +69,24 @@ class SolverEPIFOCUS(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
-        leadfield = wf.G_white
+        leadfield, axes = gain_in_weight_basis(
+            wf.G_white, self.forward, self.vector_weights
+        )
+        group_size = self._n_orient if self.vector_weights == "block" else 1
 
         n_chans, n_dipoles = leadfield.shape
 
         # Column normalization: normalize each source's leadfield to unit norm
-        col_norms = np.linalg.norm(leadfield, axis=0)
+        col_norms = np.repeat(
+            np.linalg.norm(
+                leadfield.reshape(leadfield.shape[0], -1, group_size), axis=(0, 2)
+            ),
+            group_size,
+        )
         col_norms = np.maximum(col_norms, self.eps)
         L_norm = leadfield / col_norms
 
@@ -82,7 +100,9 @@ class SolverEPIFOCUS(BaseSolver):
             K = np.linalg.solve(LLT + float(alpha) * np.identity(n_chans), L_norm).T
             # Denormalize: divide by col_norms to weight toward focal sources
             K = (1.0 / col_norms[:, np.newaxis]) * K
-            inverse_operators.append(K @ wf.sensor_transform)
+            inverse_operators.append(
+                kernel_in_forward_basis(K, axes) @ wf.sensor_transform
+            )
 
         self.inverse_operators = [
             InverseOperator(inverse_operator, self.name)

@@ -4,6 +4,7 @@ import mne
 import numpy as np
 
 from ..base import InverseOperator, SolverMeta
+from ..orientation import inverse_sqrt_blocks
 from .base_beamformer import BaseBeamformer
 from .utils import (
     build_covariance_candidates,
@@ -142,7 +143,9 @@ class SolverLCMV(BaseBeamformer):
 
         """
         self.weight_norm = weight_norm
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         noise_cov_raw = None
         if noise_cov is not None:
             noise_cov_raw, noise_cov_ch_names = self.coerce_noise_cov(noise_cov)
@@ -287,14 +290,7 @@ class SolverLCMV(BaseBeamformer):
                     W_eff = num / den[np.newaxis, :]
                 else:
                     # Invert 3x3 blocks robustly.
-                    G_inv = np.zeros_like(G)
-                    for i in range(n_src):
-                        Gi = G[i]
-                        try:
-                            G_inv[i] = np.linalg.inv(Gi)
-                        except np.linalg.LinAlgError:
-                            G_inv[i] = np.linalg.pinv(Gi, rcond=1e-12)
-
+                    G_inv = np.linalg.pinv(G, rcond=self.rank_tol, hermitian=True)
                     W_eff = np.einsum(
                         "mni,nij->mnj", CiL, G_inv, optimize=True
                     ).reshape(m, n_cols)
@@ -314,7 +310,21 @@ class SolverLCMV(BaseBeamformer):
 
             # Map weights back to raw sensor space so the operator can be applied
             # to raw sensor data (matches dSPM-MNE pattern: K_full = K_white @ W_P).
-            if self.weight_norm:
+            if self.weight_norm and self._free_orientation and not collapse_opt:
+                W_raw = sensor_transform.T @ W_eff
+                filters = W_raw.reshape(W_raw.shape[0], -1, 3).transpose(1, 0, 2)
+                if use_robust_covariance:
+                    white = W_eff.reshape(W_eff.shape[0], -1, 3).transpose(1, 0, 2)
+                    noise = white.transpose(0, 2, 1) @ white
+                else:
+                    cw = filters if noise_cov_raw is None else noise_cov_raw @ filters
+                    noise = filters.transpose(0, 2, 1) @ cw
+                W_raw = (
+                    (filters @ inverse_sqrt_blocks(noise, self.rank_tol))
+                    .transpose(1, 0, 2)
+                    .reshape(W_raw.shape)
+                )
+            elif self.weight_norm:
                 if use_robust_covariance:
                     # In whitened coordinates the sensor-noise covariance is I.
                     noise_power = np.sum(W_eff * W_eff, axis=0)
@@ -351,6 +361,7 @@ class SolverLCMV(BaseBeamformer):
             and self.free_orientation_collapse == "optimal"
         ):
             self._free_orientation = False
+            self.effective_orientation_ = "optimal"
             self._n_orient = 1
         return self
 

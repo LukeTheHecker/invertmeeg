@@ -7,7 +7,10 @@ applicable; instead, covariance-based strategies (OAS shrinkage, condition
 number targeting, trace loading) are used during ``make_inverse_operator()``.
 """
 
+import numpy as np
+
 from ..base import BaseSolver
+from ..orientation import inverse_sqrt_blocks
 
 
 class BaseBeamformer(BaseSolver):
@@ -41,8 +44,35 @@ class BaseBeamformer(BaseSolver):
     """
 
     _is_beamformer = True
-    SUPPORTS_VECTOR_ORIENTATION: bool = True
+    SUPPORTS_VECTOR_ORIENTATION: bool = False
 
     def __init__(self, *, reduce_rank=True, rank="auto", **kwargs):
         kwargs.setdefault("regularisation_method", "L")
         super().__init__(reduce_rank=reduce_rank, rank=rank, **kwargs)
+
+    def gain_norms(self, gain):
+        """One normalization per physical dipole, shared by its components."""
+        blocks = gain.reshape(len(gain), -1, self._n_orient)
+        return np.repeat(np.linalg.norm(blocks, axis=(0, 2)), self._n_orient)
+
+    @staticmethod
+    def block_filter(
+        gain, numerator, metric_gain, *, sqrt=False, noise_normalize=False
+    ):
+        """Right-normalize each three-column spatial filter on its observable subspace."""
+
+        def blocks(matrix):
+            return matrix.reshape(len(matrix), -1, 3).transpose(1, 0, 2)
+
+        metric = blocks(gain).conj().swapaxes(1, 2) @ blocks(metric_gain)
+        inverse = (
+            inverse_sqrt_blocks(metric)
+            if sqrt
+            else np.linalg.pinv(metric, rcond=1e-12, hermitian=True)
+        )
+        filters = blocks(numerator) @ inverse
+        if noise_normalize:
+            filters = filters @ inverse_sqrt_blocks(
+                filters.conj().swapaxes(1, 2) @ filters
+            )
+        return filters.transpose(1, 0, 2).reshape(numerator.shape)

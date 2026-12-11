@@ -5,7 +5,7 @@ import logging
 
 import mne
 import numpy as np
-from scipy.sparse import csr_matrix
+from scipy.sparse import block_diag, csr_matrix
 from scipy.spatial import cKDTree
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,19 @@ def source_space_signature(src) -> str:
         hasher.update(_hash_array(vertno))
         rr = np.asarray(space["rr"], dtype=np.float32)[vertno]
         hasher.update(_hash_array(rr))
+        tris = space.get("use_tris")
+        if tris is not None:
+            hasher.update(_hash_array(np.asarray(tris)))
+        neighbors = space.get("neighbor_vert")
+        if neighbors is not None:
+            for vertex in vertno:
+                hasher.update(_hash_array(np.asarray(neighbors[vertex])))
+        distances = space.get("dist")
+        if distances is not None:
+            # Distances among the active vertices are what the graph uses.
+            subset = distances.tocsr()[vertno][:, vertno]
+            for part in (subset.indptr, subset.indices, subset.data):
+                hasher.update(_hash_array(part))
     return hasher.hexdigest()
 
 
@@ -44,6 +57,18 @@ def _points_from_src(src) -> np.ndarray:
     if not points:
         return np.zeros((0, 3), dtype=float)
     return np.vstack(points)
+
+
+def _compartment_point_adjacency(src, adjacency_distance):
+    return block_diag(
+        [
+            _adjacency_from_points(
+                _points_from_src([space]), adjacency_distance=adjacency_distance
+            )
+            for space in src
+        ],
+        format="csr",
+    )
 
 
 def _adjacency_from_points(
@@ -120,8 +145,8 @@ def _adjacency_from_discrete_src(
     Prefers ``neighbor_vert`` when available and falls back to coordinate-based
     adjacency when it is missing.
     """
-    if len(src) != 1 or src[0].get("type") != "discrete":
-        msg = "Discrete fallback only supports single discrete source spaces."
+    if len(src) != 1 or src[0].get("type") not in {"vol", "discrete"}:
+        msg = "Grid adjacency requires a single volume or discrete compartment."
         raise RuntimeError(msg)
 
     space = src[0]
@@ -181,6 +206,31 @@ def build_source_adjacency(
     if cached is not None:
         return cached.copy()
 
+    if len(src) > 1 and any(space["type"] != "surf" for space in src):
+        # Keep cortical topology and each MRI label independent, including when
+        # disconnected labels occupy adjacent or coincident physical positions.
+        blocks = []
+        surfaces = [space for space in src if space["type"] == "surf"]
+        if surfaces:
+            blocks.append(mne.SourceSpaces(surfaces))
+        blocks.extend(
+            mne.SourceSpaces([space]) for space in src if space["type"] != "surf"
+        )
+        adjacency = block_diag(
+            [
+                build_source_adjacency(
+                    block,
+                    adjacency_type=mode,
+                    adjacency_distance=adjacency_distance,
+                    verbose=verbose,
+                )
+                for block in blocks
+            ],
+            format="csr",
+        )
+        _ADJ_CACHE[cache_key] = adjacency
+        return adjacency.copy()
+
     if mode == "distance":
         try:
             adjacency = mne.spatial_dist_adjacency(
@@ -204,9 +254,7 @@ def build_source_adjacency(
                     "adjacency.",
                     discrete_exc,
                 )
-                adjacency = _adjacency_from_points(
-                    _points_from_src(src), adjacency_distance=adjacency_distance
-                )
+                adjacency = _compartment_point_adjacency(src, adjacency_distance)
             _ADJ_CACHE[cache_key] = adjacency
             return adjacency.copy()
 
@@ -242,8 +290,6 @@ def build_source_adjacency(
             "discrete fallback failed (%s). Falling back to coordinate adjacency.",
             discrete_exc,
         )
-        adjacency = _adjacency_from_points(
-            _points_from_src(src), adjacency_distance=adjacency_distance
-        )
+        adjacency = _compartment_point_adjacency(src, adjacency_distance)
     _ADJ_CACHE[cache_key] = adjacency
     return adjacency.copy()

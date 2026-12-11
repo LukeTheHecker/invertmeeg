@@ -488,6 +488,10 @@ def _project_covariance_whitened(
     def from_uk(c):
         return Uk @ c
 
+    if kp <= 1 or cor_rank == 0:
+        # Keep the observable power subspace when removing a correlation mode
+        # would annihilate every remaining power mode.
+        return _unvec(Uk @ (Uk.T @ _vec(Cr)), Cr.shape[0])
     inv_sp = 1.0 / np.clip(sk, 1e-12, None)
 
     if SCIPY_OK:

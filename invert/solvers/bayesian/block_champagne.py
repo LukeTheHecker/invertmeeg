@@ -158,7 +158,9 @@ class SolverBlockChampagne(BaseSolver):
         noise_cov: mne.Covariance | None = None,
         **kwargs,
     ):
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
 
         # SSP projection only (no whitening). Block-Champagne learns a diagonal
         # residual noise covariance internally (Eq. 18).

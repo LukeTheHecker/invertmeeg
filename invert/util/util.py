@@ -107,97 +107,59 @@ def sorted_eigh(C, descending=True):
 
 
 def pos_from_forward(forward, verbose=0):
-    """Get vertex/dipole positions from mne.Forward model
+    """Return positions in the historical units (MNI mm, native coordinates m)."""
+    pos, meta = pos_from_forward_info(forward, verbose=verbose)
+    return pos * 1000 if meta["original_units"] == "mm" else pos
 
-    Parameters
-    ----------
-    forward : instance of mne.Forward
-        The forward model.
 
-    Return
-    ------
-    pos : numpy.ndarray
-        A 2D matrix containing the MNI coordinates of the vertices/ dipoles
+def pos_from_forward_info(
+    forward, verbose=0, *, subjects_dir=None
+) -> tuple[np.ndarray, dict[str, str]]:
+    """Return active dipole positions in metres and the coordinate frame used."""
+    from mne.io.constants import FIFF
 
-    Note
-    ----
-    forward must contain some subject id in forward["src"][0]["subject_his_id"]
-    in order to work.
-    """
     src = forward["src"]
-    subject_his_id = src[0].get("subject_his_id")
-
-    parts = []
-    try:
-        if subject_his_id is None:
-            raise TypeError("no subject_his_id")
-        # Preferred: MNI coordinates via FreeSurfer surfaces
-        for hemi_idx, s in enumerate(src):
-            parts.append(
-                mne.vertex_to_mni(
-                    s["vertno"], hemi_idx, subject_his_id, verbose=verbose
+    pos = np.concatenate([space["rr"][space["vertno"]] for space in src])
+    frames = {space.get("coord_frame", forward.get("coord_frame")) for space in src}
+    if len(frames) != 1:
+        raise ValueError("Source compartments must share a coordinate frame")
+    frame = frames.pop()
+    frames_by_id = {FIFF.FIFFV_COORD_HEAD: "head", FIFF.FIFFV_COORD_MRI: "mri"}
+    if frame not in frames_by_id:
+        raise ValueError(f"Unsupported source coordinate frame {frame!r}")
+    subject = src[0].get("subject_his_id")
+    if subject:
+        try:
+            if frame == FIFF.FIFFV_COORD_HEAD:
+                mm = mne.head_to_mni(
+                    pos,
+                    subject,
+                    forward["mri_head_t"],
+                    subjects_dir=subjects_dir,
+                    verbose=verbose,
                 )
-            )
-    except FileNotFoundError, OSError, TypeError:
-        # Fallback: use source-space positions directly (head coordinates)
-        logger.info(
-            "FreeSurfer surfaces not found for %s, using source-space "
-            "positions instead of MNI coordinates.",
-            subject_his_id,
-        )
-        parts = [s["rr"][s["vertno"]] for s in src]
-
-    pos = np.concatenate(parts, axis=0)
-    return pos
-
-
-def pos_from_forward_info(forward, verbose=0) -> tuple[np.ndarray, dict[str, str]]:
-    """Like :func:`pos_from_forward`, but also returns coordinate metadata.
-
-    Returns
-    -------
-    pos : numpy.ndarray
-        Positions in meters.
-    info : dict
-        Keys:
-        - ``coord_frame``: ``"mni"`` or ``"head"``
-        - ``original_units``: ``"mm"`` (MNI) or ``"m"`` (head/source-space)
-        - ``units``: always ``"m"``
-    """
-    src = forward["src"]
-    subject_his_id = src[0].get("subject_his_id")
-
-    parts = []
-    coord_frame = "head"
-    original_units = "m"
-    try:
-        if subject_his_id is None:
-            raise TypeError("no subject_his_id")
-        # Preferred: MNI coordinates via FreeSurfer surfaces
-        for hemi_idx, s in enumerate(src):
-            parts.append(
-                mne.vertex_to_mni(
-                    s["vertno"], hemi_idx, subject_his_id, verbose=verbose
+            else:
+                mm = (
+                    mne.transforms.apply_trans(
+                        mne.read_talxfm(
+                            subject, subjects_dir=subjects_dir, verbose=verbose
+                        ),
+                        pos,
+                    )
+                    * 1000
                 )
+            return mm * 1e-3, {
+                "coord_frame": "mni",
+                "original_units": "mm",
+                "units": "m",
+            }
+        except FileNotFoundError, OSError, KeyError:
+            logger.info(
+                "MNI transform unavailable for %s, using native positions.", subject
             )
-        coord_frame = "mni"
-        original_units = "mm"
-    except FileNotFoundError, OSError, TypeError:
-        # Fallback: use source-space positions directly (head coordinates)
-        logger.info(
-            "FreeSurfer surfaces not found for %s, using source-space "
-            "positions instead of MNI coordinates.",
-            subject_his_id,
-        )
-        parts = [s["rr"][s["vertno"]] for s in src]
-
-    pos = np.concatenate(parts, axis=0)
-    if coord_frame == "mni":
-        # MNE's vertex_to_mni returns coordinates in millimeters.
-        pos = pos * 1e-3
     return pos, {
-        "coord_frame": coord_frame,
-        "original_units": original_units,
+        "coord_frame": frames_by_id[frame],
+        "original_units": "m",
         "units": "m",
     }
 

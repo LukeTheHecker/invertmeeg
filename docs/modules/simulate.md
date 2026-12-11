@@ -68,3 +68,19 @@ evoked, stc_true = generator.generate()
 ::: invert.simulate.gen_correlated_sources
     options:
       show_root_heading: true
+
+
+## Vector simulation truth
+
+For a free-orientation forward, use `batch = next(generator.generate_batches())`.
+`batch.y` contains signed time courses at physical locations and
+`batch.source_directions` contains one unit Cartesian direction per location
+and recording. Their product reconstructs the vector current.
+
+```python
+current = batch.source_directions[..., None] * batch.y[:, :, None, :]
+```
+
+With a fixed forward, the directions are supplied by the forward and
+`batch.source_directions` is `None`. Sensor noise, deliberate forward
+perturbations and leadfield normalization affect the sensor observations.

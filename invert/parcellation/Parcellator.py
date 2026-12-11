@@ -28,6 +28,13 @@ class Parcellator:
         subjects_dir : str, optional
             Path to the subjects directory. If None, uses MNE's default.
         """
+        if (
+            forward["src"].kind != "surface"
+            or forward["sol"]["data"].shape[1] != forward["nsource"]
+        ):
+            raise ValueError(
+                "Annotation parcellation requires a scalar cortical forward"
+            )
         self.forward = forward
         self.adjacency = adjacency
         self.leadfield = forward["sol"]["data"]

@@ -22,6 +22,8 @@ class SolverESMV(BaseBeamformer):
 
     """
 
+    SUPPORTS_VECTOR_ORIENTATION = True
+
     meta = SolverMeta(
         slug="esmv",
         full_name="Eigenspace-based Minimum Variance",
@@ -88,7 +90,9 @@ class SolverESMV(BaseBeamformer):
         self : object returns itself for convenience
 
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         if noise_cov is not None:
             self.coerce_noise_cov(noise_cov)
         # For beamformers, covariance estimation should use many samples.
@@ -105,7 +109,7 @@ class SolverESMV(BaseBeamformer):
         _n_chans_raw, _n_dipoles = leadfield.shape
         y_raw = np.asarray(data, dtype=float)
 
-        lead_norms = np.linalg.norm(leadfield, axis=0)
+        lead_norms = self.gain_norms(leadfield)
         leadfield /= np.maximum(lead_norms, self.eps)
 
         if self.use_robust_covariance:
@@ -131,7 +135,7 @@ class SolverESMV(BaseBeamformer):
             sensor_transform = wf.sensor_transform
             leadfield_eff = wf.G_white
             y_eff = sensor_transform @ y_raw
-        leadfield_eff /= np.maximum(np.linalg.norm(leadfield_eff, axis=0), self.eps)
+        leadfield_eff /= np.maximum(self.gain_norms(leadfield_eff), self.eps)
         n_chans_eff = int(leadfield_eff.shape[0])
         I = np.identity(n_chans_eff)
 
@@ -191,6 +195,16 @@ class SolverESMV(BaseBeamformer):
             cov_scale = max(np.linalg.norm(cov_mat, ord=2), np.finfo(float).tiny)
             C_inv = self.robust_inverse(cov_mat / cov_scale)
             C_inv_leadfield = C_inv @ leadfield_eff
+            if self._n_orient == 3:
+                W = self.block_filter(leadfield_eff, C_inv_leadfield, C_inv_leadfield)
+                W = subspace_operator @ W
+                if self.enforce_unit_gain_after_subspace:
+                    blocks = W.reshape(len(W), -1, 3).transpose(1, 0, 2)
+                    gain = leadfield_eff.reshape(len(W), -1, 3).transpose(1, 2, 0)
+                    blocks = blocks @ np.linalg.pinv(gain @ blocks, rcond=1e-10)
+                    W = blocks.transpose(1, 0, 2).reshape(W.shape)
+                inverse_operators.append(W.T @ sensor_transform)
+                continue
             diag_elements = np.einsum("ij,ji->i", leadfield_eff.T, C_inv_leadfield)
             W_mv = np.zeros_like(C_inv_leadfield)
             valid = np.abs(diag_elements) > self.eps

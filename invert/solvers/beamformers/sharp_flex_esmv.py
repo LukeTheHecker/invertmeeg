@@ -81,6 +81,9 @@ class SolverSharpFlexESMV(BaseBeamformer):
         self._acp = params
         self._inner_kwargs = dict(kwargs)
         self._inner_kwargs.pop("verbose", None)
+        self._inner_kwargs.pop(
+            "orientation", None
+        )  # Outer solver already projected the forward.
         return super().__init__(reduce_rank=reduce_rank, rank=rank, **kwargs)
 
     def make_inverse_operator(
@@ -92,7 +95,9 @@ class SolverSharpFlexESMV(BaseBeamformer):
         noise_cov: mne.Covariance | None = None,
         **kwargs,
     ):
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         if noise_cov is not None:
             self.coerce_noise_cov(noise_cov)
         self._noise_cov = noise_cov

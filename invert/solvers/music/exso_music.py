@@ -51,6 +51,8 @@ class SolverExSoMUSIC(BaseSolver):
         ],
     )
 
+    DEFAULT_SURFACE_ORIENTATION = "pca"
+
     def __init__(
         self,
         name="ExSo-MUSIC",
@@ -118,7 +120,7 @@ class SolverExSoMUSIC(BaseSolver):
         self.sensor_rank = sensor_rank
         # ExSo steering vectors are scalar; use PCA reduction for free-orientation
         # volume/discrete forwards unless the user explicitly overrides.
-        kwargs.setdefault("orientation", "pca")
+
         return super().__init__(**kwargs)
 
     def make_inverse_operator(
@@ -161,7 +163,9 @@ class SolverExSoMUSIC(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         data = self.unpack_data_obj(mne_obj)
         data = wf.sensor_transform @ data

@@ -229,7 +229,9 @@ class SolverVesper(BaseSolver):
             raise ValueError(msg)
         if len(keep) != len(forward.ch_names):
             forward = forward.copy().pick_channels(keep, ordered=True)
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         self._whitener = self.prepare_whitened_forward(noise_cov)
         adjacency = build_source_adjacency(self.forward["src"])
         self._atoms = _patch_dictionary(adjacency)

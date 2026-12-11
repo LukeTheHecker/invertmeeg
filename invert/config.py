@@ -109,7 +109,6 @@ SOLVERS_AUTOINVERSE = {
     "PATCH": [
         "eLORETA",
         "Convexity-Champagne",
-        "Patch-Champagne",
         "Low-SNR-Champagne",
         "FLEX-AP",
         "FLEX-MUSIC",
@@ -133,7 +132,6 @@ SOLVERS_AUTOINVERSE = {
         "GPT",
         "Convexity-Champagne",
         "Low-SNR-Champagne",
-        "Patch-Champagne",
         "FLEX-AP",
         "FLEX-MUSIC",
         "FLEX-SSM",

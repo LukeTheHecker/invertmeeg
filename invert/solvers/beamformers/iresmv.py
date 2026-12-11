@@ -75,7 +75,9 @@ class SolverIRESMV(BaseBeamformer):
         noise_cov: mne.Covariance | None = None,
         **kwargs,
     ):
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         self.prepare_whitened_forward(noise_cov)
         self.inverse_operators = []
         return self

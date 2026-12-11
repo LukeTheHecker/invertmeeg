@@ -205,6 +205,27 @@ def _debias(G, M, X, n_orient, max_iter=200, tol=1e-6):
     X_act = X[active_idx]
     n_act = len(active_idx)
 
+    if n_orient > 1:
+        # Each column is the sensor-time contribution of a whole active dipole.
+        grouped = np.einsum(
+            "mki,kit->mtk",
+            G_act.reshape(len(G), -1, n_orient),
+            X_act.reshape(-1, n_orient, M.shape[1]),
+        ).reshape(M.size, -1)
+        gram = grouped.T @ grouped
+        target = grouped.T @ M.ravel()
+        lip = max(np.linalg.norm(gram, 2), np.finfo(float).tiny)
+        factors = np.ones(len(active_pos))
+        for _ in range(max_iter):
+            updated = np.maximum(1, factors - (gram @ factors - target) / lip)
+            if np.linalg.norm(updated - factors) <= tol * np.linalg.norm(factors):
+                factors = updated
+                break
+            factors = updated
+        X = X.copy()
+        X[active_idx] *= np.repeat(factors, n_orient)[:, None]
+        return X
+
     # Lipschitz constant for the diagonal-scaling sub-problem
     x_norms = np.sqrt(np.sum(X_act**2, axis=1))
     lip = 1.1 * np.linalg.norm(G_act * x_norms, ord=2) ** 2
@@ -304,11 +325,21 @@ class SolverMxNEBCD(BaseSolver):
         noise_cov : mne.Covariance | None
             Noise covariance for sensor whitening.
         """
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         self.prepare_whitened_forward(noise_cov)
         return self
 
-    def apply_inverse_operator(
+    def apply_inverse_operator_vector(self, mne_obj, **kwargs):
+        if self._n_orient != 3:
+            raise ValueError("Vector output requires a free-orientation fit")
+        return self.source_to_object_vector(self._estimate(mne_obj, **kwargs))
+
+    def apply_inverse_operator(self, mne_obj, *args, **kwargs):
+        return self.source_to_object(self._estimate(mne_obj, *args, **kwargs))
+
+    def _estimate(
         self,
         mne_obj,
         alpha=0.2,
@@ -322,7 +353,7 @@ class SolverMxNEBCD(BaseSolver):
         center_data=True,
         depth=0.8,
         depth_limit=10.0,
-    ) -> mne.SourceEstimate:
+    ) -> np.ndarray:
         """Apply the MxNE-BCD solver.
 
         Parameters
@@ -390,8 +421,8 @@ class SolverMxNEBCD(BaseSolver):
             Vh = Vh[:rank]
 
         n_times = M.shape[1]
-        if n_times == 0 or np.allclose(M, 0):
-            return self.source_to_object(np.zeros((n_sources, data.shape[1])))
+        if n_times == 0 or not np.any(M):
+            return np.zeros((n_sources, data.shape[1]))
 
         # ------------------------------------------------------------------
         # Regularization: alpha as fraction of alpha_max
@@ -399,7 +430,7 @@ class SolverMxNEBCD(BaseSolver):
         GtM = G.T @ M
         alpha_max = _norm_l2inf(GtM, n_orient)
         if alpha_max == 0:
-            return self.source_to_object(np.zeros((n_sources, data.shape[1])))
+            return np.zeros((n_sources, data.shape[1]))
         alpha_eff = float(alpha) * alpha_max
 
         # ------------------------------------------------------------------
@@ -472,4 +503,4 @@ class SolverMxNEBCD(BaseSolver):
         if Vh is not None:
             X = X @ Vh
 
-        return self.source_to_object(X)
+        return X

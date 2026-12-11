@@ -72,7 +72,7 @@ class SolverGFTMNE(BaseSolver):
         self : object returns itself for convenience
         """
         super().make_inverse_operator(
-            forward, *args, reference=None, alpha=alpha, **kwargs
+            forward, *args, reference=None, alpha=alpha, noise_cov=noise_cov, **kwargs
         )
         wf = self.prepare_whitened_forward(noise_cov)
         leadfield = wf.G_white

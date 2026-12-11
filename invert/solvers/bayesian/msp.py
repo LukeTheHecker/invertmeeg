@@ -44,6 +44,8 @@ class SolverMSP(BaseSolver):
         ],
     )
 
+    DEFAULT_SURFACE_ORIENTATION = "pca"
+
     def __init__(
         self,
         patterns=None,
@@ -101,7 +103,7 @@ class SolverMSP(BaseSolver):
         self.sensor_rank = sensor_rank
         # MSP operates on scalar source amplitudes; for free-orientation
         # volume/discrete forwards, reduce to scalar orientations by default.
-        kwargs.setdefault("orientation", "pca")
+
         return super().__init__(reduce_rank=reduce_rank, rank=rank, **kwargs)
 
     def make_inverse_operator(
@@ -129,7 +131,9 @@ class SolverMSP(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         data = self.unpack_data_obj(mne_obj)
         data = wf.sensor_transform @ data

@@ -98,17 +98,12 @@ class SolverAdaptFlexESMV(BaseBeamformer):
             self.is_prepared = True
             return
 
-        if self.adjacency_type == "spatial":
-            adjacency = build_source_adjacency(
-                self.forward["src"],
-                adjacency_type="spatial",
-                adjacency_distance=self.adjacency_distance,
-                verbose=0,
-            )
-        else:
-            adjacency = mne.spatial_dist_adjacency(
-                self.forward["src"], self.adjacency_distance, verbose=None
-            )
+        adjacency = build_source_adjacency(
+            self.forward["src"],
+            adjacency_type=self.adjacency_type,
+            adjacency_distance=self.adjacency_distance,
+            verbose=0,
+        )
 
         LL = laplacian(adjacency)
         if LL.shape != (n_locs, n_locs):
@@ -154,7 +149,9 @@ class SolverAdaptFlexESMV(BaseBeamformer):
         cov_reg_cond_target: float = 1e4,
         **kwargs,
     ):
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         self.is_prepared = False
         data = self.unpack_data_obj(mne_obj)

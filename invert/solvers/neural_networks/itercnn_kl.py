@@ -240,9 +240,10 @@ class SolverIterCNNKL(BaseSolver):
         alpha: str | float = "auto",
         **kwargs,
     ):
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         self.prepare_whitened_forward(noise_cov)
-        self.forward = forward
         self.simulation_config = simulation_config
 
         self.n_dense_units = int(n_dense_units)

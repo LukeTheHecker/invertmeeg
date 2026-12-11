@@ -15,7 +15,7 @@ from scipy.spatial.distance import cdist
 
 from invert import Solver
 from invert.forward import create_forward_model, get_info
-from invert.solver_registry import iter_solver_specs
+from invert.solver_registry import get_orientation_capabilities, iter_solver_specs
 from invert.solvers.orientation import ensure_surface_free_surf_ori
 
 ot = pytest.importorskip("ot")
@@ -45,14 +45,8 @@ MUSIC_SOLVERS = {"music", "rap-music", "trap-music", "flex-music"}
 # Null baseline — outputs random noise, orientation is meaningless
 RANDOM_BASELINE = {"random-noise"}
 
-# Non-beamformer solvers with SUPPORTS_VECTOR_ORIENTATION = True
-_VECTOR_MIN_NORM = {"mne", "eloreta", "epifocus", "wmne", "backus-gilbert"}
-
-# Solvers that support orientation="free" (mirrors base.py logic at line ~2070)
 FREE_ORIENTATION_SOLVERS = {
-    sid
-    for sid, spec in _ALL_SPECS.items()
-    if sid in _VECTOR_MIN_NORM or ".beamformers." in spec.module_path
+    sid for sid in _ALL_SPECS if "free" in get_orientation_capabilities(sid)["modes"]
 }
 
 

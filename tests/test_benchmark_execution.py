@@ -9,6 +9,23 @@ from invert.benchmark import runner as mod
 from invert.benchmark.datasets import BENCHMARK_DATASETS
 
 
+def test_band_power_has_only_spatial_benchmark_scores(forward_model, sensor_info):
+    runner = mod.BenchmarkRunner(
+        forward_model,
+        sensor_info,
+        solvers=["dics"],
+        datasets={"focal": BENCHMARK_DATASETS["focal_source"]},
+        n_samples=1,
+        random_seed=37,
+        n_jobs=1,
+    )
+    (result,) = runner.run()
+    assert result.samples[0].error is None
+    assert result.metrics["emd"].valid_count == 1
+    assert result.metrics["correlation"].valid_count == 0
+    assert result.metrics["local_correlation"].valid_count == 0
+
+
 @pytest.mark.parametrize("solver_id,n_jobs", [("dspm", 1), ("lcmv", 2)])
 def test_benchmark_matches_public_solver_per_recording(
     monkeypatch, forward_model, sensor_info, solver_id, n_jobs

@@ -249,6 +249,7 @@ def _evaluate_solver_mode(
     peak_time: float = PEAK_TIME,
     peak_window: float = PEAK_WINDOW,
     orientation: str | None = None,
+    vector_weights: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     spec = get_solver_spec(solver_id)
     solver_cls = get_solver_class(solver_id)
@@ -273,6 +274,8 @@ def _evaluate_solver_mode(
             solver_kwargs = dict(spec.default_kwargs)
             if orientation is not None:
                 solver_kwargs["orientation"] = orientation
+            if vector_weights is not None:
+                solver_kwargs["vector_weights"] = vector_weights
             solver = solver_cls(**solver_kwargs)
             mne_obj = run.epochs if solver_id in USE_EPOCHS_FOR_COV else run.evoked
             try:
@@ -308,13 +311,16 @@ def _evaluate_solver_mode(
                     source_mat = _collapse_orientation(stc.data, run.pos.shape[0])
                     metrics = evaluate_all(
                         run.y_true,
-                        source_mat,
+                        np.max(np.abs(source_mat), axis=1, keepdims=True),
                         run.adjacency,
                         run.adjacency,
                         run.pos,
                         run.pos,
                     )
-                    sample_metrics.append(_sample_metrics_from_eval(metrics))
+                    sample = _sample_metrics_from_eval(metrics)
+                    # The supplied ground truth identifies a location at peak latency only.
+                    sample.correlation = sample.local_correlation = float("nan")
+                    sample_metrics.append(sample)
                     peak_idx = int(np.argmax(np.max(np.abs(source_mat), axis=1)))
                     peak_pos = run.pos[peak_idx]
                     peak_error = float(
@@ -360,6 +366,7 @@ def _evaluate_solver_mode(
         "peak_time_s": float(peak_time),
         "peak_window_s": float(peak_window),
         "orientation": orientation,
+        "vector_weights": vector_weights,
         "failures": failures,
     }
     return result, mode_summary
@@ -486,9 +493,18 @@ def main() -> int:
         default=None,
         help="Optional orientation override applied to all selected solvers.",
     )
+    parser.add_argument(
+        "--vector-weights",
+        choices=["cartesian", "block"],
+        help="Compare vector priors for eLORETA, wMNE and EPIFOCUS.",
+    )
     args = parser.parse_args()
 
     solver_ids = _resolve_solver_ids(args.solvers, args.exclude, args.include_internal)
+    if args.vector_weights and set(solver_ids) - {"eloreta", "wmne", "epifocus"}:
+        parser.error(
+            "--vector-weights requires a selection from eloreta, wmne, epifocus"
+        )
     if not solver_ids:
         raise SystemExit("No solvers selected after applying filters.")
 
@@ -540,6 +556,7 @@ def main() -> int:
                 peak_time=args.peak_time,
                 peak_window=args.peak_window,
                 orientation=args.orientation,
+                vector_weights=args.vector_weights,
             )
             all_results.append(result)
             summaries.append(summary)
