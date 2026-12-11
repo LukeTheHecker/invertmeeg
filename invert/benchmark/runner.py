@@ -35,6 +35,7 @@ from invert.solver_registry import (  # noqa: E402
     iter_solver_specs,
 )
 from invert.solvers.base import BaseSolver  # noqa: E402
+from invert.util.source_adjacency import build_source_adjacency  # noqa: E402
 from invert.util.util import pos_from_forward_info  # noqa: E402
 
 from .datasets import BENCHMARK_DATASETS, DatasetConfig  # noqa: E402
@@ -108,7 +109,7 @@ def _default_nn_batch_size(forward: mne.Forward) -> int:
     significantly improves ANN solver quality (see ann_testbench round-2/3).
     """
     try:
-        n_dipoles = int(forward["sol"]["data"].shape[1])
+        n_dipoles = int(forward["nsource"])
     except Exception:
         return 1
     return max(4096, 12 * n_dipoles)
@@ -311,7 +312,13 @@ def _compute_and_apply_worker(
     )
     stc = solver.apply_inverse_operator(evoked, **apply_params)
     y_pred = stc.data
+    quantity = getattr(solver, "output_quantity_", None)
+    if quantity == "vector_magnitude":
+        y_sample = np.abs(y_sample)
     metrics = evaluate_all(y_sample, y_pred, adjacency, adjacency, pos, pos)
+    if quantity == "band_power":
+        # A fitted band-power map contains no temporal waveform.
+        metrics.update(correlation=np.nan, local_correlation=np.nan)
     return idx, metrics
 
 
@@ -351,6 +358,14 @@ def _make_inverse_operator_with_covariance(
 ) -> None:
     """Compute an inverse operator using an MNE covariance object."""
     kwargs = dict(make_kwargs or {})
+    if evoked is not None and (
+        solver.orientation == "pca"
+        or (
+            solver.orientation == "auto"
+            and forward["sol"]["ncol"] == 3 * forward["nsource"]
+        )
+    ):
+        kwargs.setdefault("orientation_data", evoked)
     if require_data:
         assert evoked is not None
         solver.make_inverse_operator(
@@ -578,7 +593,7 @@ class BenchmarkRunner:
         self, *, on_result: Callable[[BenchmarkResult], None] | None = None
     ) -> list[BenchmarkResult]:
         pos, _ = pos_from_forward_info(self.forward)
-        adjacency = mne.spatial_src_adjacency(self.forward["src"], verbose=0)
+        adjacency = build_source_adjacency(self.forward["src"], verbose=0)
         results = []
 
         # Total number of (dataset, solver) combinations for overall progress
@@ -666,6 +681,30 @@ class BenchmarkRunner:
                             solver_name,
                         )
                         params = dict(make_params)
+                        free_input = (
+                            self.forward["sol"]["ncol"] == 3 * self.forward["nsource"]
+                        )
+                        needs_pca = solver.orientation == "pca" or (
+                            solver.orientation == "auto"
+                            and self.forward["src"].kind != "surface"
+                        )
+                        if (
+                            free_input
+                            and needs_pca
+                            and "orientation_data" not in params
+                        ):
+                            # Shared training directions must be fitted independently of the test set.
+                            calibration = train_sim_config.model_copy(
+                                update={"batch_size": 1}
+                            )
+                            calibration_batch = next(
+                                SimulationGenerator(
+                                    self.forward, config=calibration
+                                ).generate_batches()
+                            )
+                            params["orientation_data"] = mne.EvokedArray(
+                                calibration_batch.x[0], recording_info, verbose=False
+                            )
                         alpha = params.pop("alpha", "auto")
                         t_make = time.perf_counter()
                         solver.make_inverse_operator(

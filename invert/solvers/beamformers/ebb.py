@@ -5,6 +5,7 @@ import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 
 from ..base import InverseOperator, SolverMeta
+from ..orientation import inverse_sqrt_blocks
 from .base_beamformer import BaseBeamformer
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,8 @@ class SolverEBB(BaseBeamformer):
     [1] Wipf, D., & Nagarajan, S. (2009). A unified Bayesian framework for
         MEG/EEG source imaging. NeuroImage, 44(3), 947-966.
     """
+
+    SUPPORTS_VECTOR_ORIENTATION = True
 
     meta = SolverMeta(
         slug="ebb",
@@ -81,14 +84,16 @@ class SolverEBB(BaseBeamformer):
         tol : float
             Convergence tolerance for source variance updates.
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
 
         data = self.unpack_data_obj(mne_obj)
 
         wf = self.prepare_whitened_forward(noise_cov)
         L = wf.G_white.copy()
         sensor_transform = wf.sensor_transform
-        n_channels = wf.n_eff
+        n_channels = L.shape[0]
         n_sources = L.shape[1]
 
         # Whiten data and compute covariance
@@ -128,6 +133,8 @@ class SolverEBB(BaseBeamformer):
 
                 # EM update: gamma_new = diag(Sigma_s) + mean(mu^2, axis=1)
                 gamma_new = diag_Sigma_s + np.mean(mu**2, axis=1)
+                if self._n_orient == 3:
+                    gamma_new = np.repeat(gamma_new.reshape(-1, 3).mean(axis=1), 3)
                 gamma_new = np.maximum(gamma_new, 1e-12)
 
                 # Convergence check
@@ -160,7 +167,13 @@ class SolverEBB(BaseBeamformer):
             W = (gamma[:, None] * L.T) @ SiI
 
             # Unit-noise-gain normalization
-            if weight_norm:
+            if weight_norm and self._n_orient == 3:
+                blocks = W.reshape(-1, 3, n_channels)
+                W = (
+                    inverse_sqrt_blocks(alpha * (blocks @ blocks.transpose(0, 2, 1)))
+                    @ blocks
+                ).reshape(W.shape)
+            elif weight_norm:
                 # noise_gain_i = W_i @ Cn @ W_i^T = alpha * ||W_i||^2
                 noise_gain = alpha * np.sum(W**2, axis=1)
                 W /= np.sqrt(np.maximum(noise_gain, 1e-30))[:, None]

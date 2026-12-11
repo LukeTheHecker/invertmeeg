@@ -113,7 +113,9 @@ class SolverAPSE(BaseSolver):
         # fixed value so no grid search / GCV edge warning is triggered.
         if alpha == "auto":
             alpha = 0.01
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
 
         # Get data and leadfield
@@ -592,14 +594,8 @@ class SolverAPSE(BaseSolver):
                         ] + blend * weighted_mean
 
         # Create new source estimate with smoothed data
-        stc_smooth = mne.SourceEstimate(
-            data=data,
-            vertices=stc.vertices,
-            tmin=stc.tmin,
-            tstep=stc.tstep,
-            subject=stc.subject,
-        )
-
+        stc_smooth = stc.copy()
+        stc_smooth.data = data
         return stc_smooth
 
     def _apply_continuous_solution_smoothing(self, stc):
@@ -650,12 +646,6 @@ class SolverAPSE(BaseSolver):
                 eligible, :
             ] + blend_factors[:, None] * representative_signal
 
-        stc_continuous = mne.SourceEstimate(
-            data=data,
-            vertices=stc.vertices,
-            tmin=stc.tmin,
-            tstep=stc.tstep,
-            subject=stc.subject,
-        )
-
+        stc_continuous = stc.copy()
+        stc_continuous.data = data
         return stc_continuous

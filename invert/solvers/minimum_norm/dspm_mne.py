@@ -111,7 +111,9 @@ class SolverDSPMMNE(BaseSolver):
         **kwargs,
     ):
         """Calculate inverse operators for a lambda2 grid."""
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         if noise_cov is None:
             noise_cov = self.make_identity_noise_cov(list(self.forward.ch_names))
 

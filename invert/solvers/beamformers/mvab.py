@@ -19,6 +19,8 @@ class SolverMVAB(BaseBeamformer):
         Engineering, 51(10), 1726-1734.
     """
 
+    SUPPORTS_VECTOR_ORIENTATION = True
+
     meta = SolverMeta(
         slug="mvab",
         full_name="Minimum Variance Adaptive Beamformer",
@@ -77,11 +79,16 @@ class SolverMVAB(BaseBeamformer):
         self : object returns itself for convenience
 
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         data = self.unpack_data_obj(mne_obj)
         leadfield = wf.G_white
-        leadfield /= np.linalg.norm(leadfield, axis=0)
+        norms = self.gain_norms(leadfield)
+        leadfield = np.divide(
+            leadfield, norms, out=np.zeros_like(leadfield), where=norms > 0
+        )
         n_chans, n_dipoles = leadfield.shape
 
         y = wf.sensor_transform @ data
@@ -105,6 +112,13 @@ class SolverMVAB(BaseBeamformer):
         inverse_operators = []
         for cov_mat in cov_mats:
             C_inv = self.robust_inverse(cov_mat)
+            if self._n_orient == 3:
+                U = C_inv @ leadfield
+                W = self.block_filter(
+                    leadfield, U, U, sqrt=False, noise_normalize=weight_norm
+                )
+                inverse_operators.append(W.T @ wf.sensor_transform)
+                continue
 
             # Per-source scalar MVAB: w_i = R⁻¹ l_i / (l_i^T R⁻¹ l_i)
             CiL = C_inv @ leadfield

@@ -1,4 +1,5 @@
 import logging
+from typing import Any
 
 import mne
 import numpy as np
@@ -11,7 +12,8 @@ from ..evaluate.evaluate import eval_emd, eval_mean_localization_error
 from ..invert import Solver
 from ..models.priors import PriorEnum
 from ..simulate import SimulationGenerator
-from ..util import pos_from_forward
+from ..util.source_adjacency import build_source_adjacency
+from ..util.util import pos_from_forward_info
 
 logger = logging.getLogger(__name__)
 
@@ -148,9 +150,8 @@ class AutoInverse:
         self.n_timepoints = n_timepoints
         self.verbose = verbose
         self.report: Report | None = None
-        self.sim_params = None
+        self.sim_params: dict[str, Any] | None = None
         self.solvers_to_test = None
-        self.simulation_config = None
 
     def fit(
         self,
@@ -240,18 +241,15 @@ class AutoInverse:
         )
 
         # Create generator with prior-specific parameters
-        assert self.simulation_config is not None  # type: ignore[attr-defined]
-        sim_gen = SimulationGenerator(
-            fwd=forward,
+        params = dict(self.sim_params or {})
+        params.update(
             batch_size=self.n_samples,
             batch_repetitions=1,
             n_timepoints=self.n_timepoints,
             verbose=0,
-            **self.sim_params,  # type: ignore[arg-type]
         )
-
-        # Get one batch of simulated data
-        x_sim, y_sim, info = next(sim_gen.generate())
+        batch = next(SimulationGenerator(forward, **params).generate_batches())
+        x_sim, y_sim = batch.x, batch.y
 
         logger.info(f"Generated data shapes: X={x_sim.shape}, Y={y_sim.shape}")
         return x_sim, y_sim
@@ -277,8 +275,9 @@ class AutoInverse:
         x_sim, y_sim = simulated_data
 
         # Get positions for EMD and MLE calculation
-        pos = pos_from_forward(forward)
-        adjacency = mne.spatial_src_adjacency(forward["src"], verbose=0)
+        positions_m, _ = pos_from_forward_info(forward)
+        pos = 1000 * positions_m
+        adjacency = build_source_adjacency(forward["src"], verbose=0)
         distance_matrix = cdist(pos, pos)
 
         # Get info from forward model for creating EvokedArray
@@ -361,8 +360,8 @@ class AutoInverse:
                         emd = np.nan
                     else:
                         mle = eval_mean_localization_error(
-                            y_true[:, np.newaxis],
-                            y_pred[:, np.newaxis],
+                            y_true,
+                            y_pred,
                             adjacency,
                             adjacency,
                             pos,

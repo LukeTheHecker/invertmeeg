@@ -39,6 +39,8 @@ class SolverFLEXMUSIC(BaseSolver):
         ],
     )
 
+    DEFAULT_SURFACE_ORIENTATION = "pca"
+
     def __init__(self, name="FLEX-MUSIC", scale_leadfield=False, **kwargs):
         self.name = name
         self.is_prepared = False
@@ -46,7 +48,7 @@ class SolverFLEXMUSIC(BaseSolver):
         # FLEX-MUSIC patch/adjaency machinery is scalar-source based.
         # For free-orientation volume/discrete forwards, reduce to scalar
         # orientations by default.
-        kwargs.setdefault("orientation", "pca")
+
         return super().__init__(**kwargs)
 
     def make_inverse_operator(
@@ -112,7 +114,9 @@ class SolverFLEXMUSIC(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         self.is_prepared = False
 
@@ -359,17 +363,12 @@ class SolverFLEXMUSIC(BaseSolver):
             self.is_prepared = True
             return
 
-        if self.adjacency_type == "spatial":
-            adjacency = build_source_adjacency(
-                self.forward["src"],
-                adjacency_type="spatial",
-                adjacency_distance=self.adjacency_distance,
-                verbose=0,
-            )
-        else:
-            adjacency = mne.spatial_dist_adjacency(
-                self.forward["src"], self.adjacency_distance, verbose=None
-            )
+        adjacency = build_source_adjacency(
+            self.forward["src"],
+            adjacency_type=self.adjacency_type,
+            adjacency_distance=self.adjacency_distance,
+            verbose=0,
+        )
 
         LL = laplacian(adjacency)
 

@@ -2,6 +2,8 @@ import mne
 import numpy as np
 from scipy.spatial.distance import cdist
 
+from invert.util.source_adjacency import build_source_adjacency
+
 from ...util.util import pos_from_forward
 from ..base import InverseOperator, SolverMeta
 from .base_beamformer import BaseBeamformer
@@ -102,7 +104,9 @@ class SolverMCMV(BaseBeamformer):
         Implements the MCMV formula: w = C_inv @ G @ inv(G.T @ C_inv @ G) @ f
         where G is the constraint matrix (m x k) and f is the constraint vector.
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         data = self.unpack_data_obj(mne_obj)
 
         wf = self.prepare_whitened_forward(noise_cov)
@@ -259,7 +263,7 @@ class SolverMCMV(BaseBeamformer):
             power = numerator / denominator
 
             # Find local maxima using source-space adjacency
-            adjacency = mne.spatial_src_adjacency(forward["src"], verbose=0)
+            adjacency = build_source_adjacency(forward["src"], verbose=0)
             peak_indices = _find_local_maxima(power, adjacency, n_preloc_peaks)
 
             # For each source: constraints = [i] + peaks (excluding i)

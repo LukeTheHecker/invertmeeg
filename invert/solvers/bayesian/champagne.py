@@ -188,7 +188,9 @@ class SolverChampagne(BaseSolver):
         self : object returns itself for convenience
 
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
 
         n_chans = self.leadfield.shape[0]
         supplied_noise = noise_cov is not None

@@ -53,6 +53,10 @@ docs = [
 notebooks = [
     "ipykernel",
 ]
+export = [
+    "h5io>=0.2.6",
+    "h5py>=3.16.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/LukeTheHecker/invertmeeg"

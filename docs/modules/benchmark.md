@@ -2,6 +2,8 @@
 
 The `benchmark` module provides a framework for systematically comparing solver performance across different datasets and conditions.
 
+The scalar application of a vector-current fit returns a magnitude. Its temporal correlation uses the magnitude of the simulated current at each location. DICS produces a single band-power map, so its waveform correlations have zero valid samples. Compare its spatial metrics with those of other methods.
+
 ## Overview
 
 The benchmarking framework supports:

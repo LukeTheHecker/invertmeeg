@@ -9,6 +9,28 @@ from mne.io.constants import FIFF
 from numpy.lib.stride_tricks import as_strided
 
 
+def validate_vector_weights(mode):
+    if mode not in {"cartesian", "block"}:
+        raise ValueError("vector_weights must be cartesian or block")
+    return mode
+
+
+def gain_in_weight_basis(gain, forward, mode):
+    """Express triplets in physical Cartesian axes for a component-wise prior."""
+    if mode != "cartesian" or gain.shape[1] == forward["nsource"]:
+        return gain, None
+    axes = np.asarray(forward["source_nn"]).reshape(-1, 3, 3)
+    cartesian = gain.reshape(len(gain), -1, 3).transpose(1, 0, 2) @ axes
+    return cartesian.transpose(1, 0, 2).reshape(gain.shape), axes
+
+
+def kernel_in_forward_basis(kernel, axes):
+    """Return a physical Cartesian kernel in the forward's local components."""
+    if axes is None:
+        return kernel
+    return (axes @ kernel.reshape(len(axes), 3, -1)).reshape(kernel.shape)
+
+
 @dataclass(frozen=True)
 class LeadfieldView:
     """Lightweight view helpers for block-structured leadfields.
@@ -123,7 +145,10 @@ def estimate_orientation_pca(
     tr = np.trace(A, axis1=1, axis2=2) / 3.0
     scale = float(np.median(tr))
     eps = float(np.finfo(float).eps)
-    scale = max(scale, eps)
+    if not np.any(Y) or not np.any(tr > 0):
+        raise ValueError("Orientation is undefined for zero data or zero gain")
+    if scale == 0:
+        scale = float(np.median(tr[tr > 0]))
     alpha = float(reg) * scale
     alpha = max(alpha, eps * scale)
 
@@ -202,3 +227,12 @@ def ensure_surface_free_surf_ori(forward: mne.Forward) -> mne.Forward:
         use_cps=True,
         verbose=0,
     )
+
+
+def inverse_sqrt_blocks(matrices, rtol=1e-12):
+    """Symmetric inverse square roots on the observable subspace of each block."""
+    vals, axes = np.linalg.eigh((matrices + matrices.conj().swapaxes(-1, -2)) * 0.5)
+    factors = np.zeros_like(vals)
+    keep = vals > rtol * np.maximum(vals[..., -1:], 0)
+    factors[keep] = 1.0 / np.sqrt(vals[keep])
+    return (axes * factors[..., None, :]) @ axes.conj().swapaxes(-1, -2)

@@ -13,7 +13,7 @@ from .noise import (
     apply_sensor_noise_single,
     powerlaw_noise,
 )
-from .spatial import build_adjacency, build_spatial_basis
+from .spatial import build_adjacency, build_spatial_basis, sample_oriented_gain
 
 
 class SimulationGenerator:
@@ -48,7 +48,9 @@ class SimulationGenerator:
         self.channel_types = np.array(fwd["info"].get_channel_types())
         self.leadfield_original = deepcopy(fwd["sol"]["data"])
         self.leadfield = deepcopy(self.leadfield_original)
-        self.n_chans, self.n_dipoles = self.leadfield.shape
+        self.n_chans = self.leadfield.shape[0]
+        self.n_dipoles = int(fwd["nsource"])
+        self.free_orientation = self.leadfield.shape[1] == self.n_dipoles * 3
 
         # Initialize random number generator
         self.rng = np.random.default_rng(self.config.random_seed)
@@ -70,7 +72,7 @@ class SimulationGenerator:
         self._setup_correlation_samplers()
 
         # Normalize leadfield if requested
-        if self.config.normalize_leadfield:
+        if self.config.normalize_leadfield and not self.free_orientation:
             self.leadfield /= np.linalg.norm(self.leadfield, axis=0)
 
     def _precompute_spatial_operators(self):
@@ -93,11 +95,12 @@ class SimulationGenerator:
             self.min_order = 0
             self.max_order = self.config.n_orders
 
-        self.sources, self.sources_dense, self.gradient = build_spatial_basis(
+        self.sources, _, self.gradient = build_spatial_basis(
             self.adjacency,
             self.n_dipoles,
             self.min_order,
             self.max_order,
+            return_dense=False,
             diffusion_smoothing=self.config.diffusion_smoothing,
             diffusion_parameter=self.config.diffusion_parameter,
         )
@@ -260,7 +263,7 @@ class SimulationGenerator:
 
         y_patches = np.stack(
             [
-                (amplitudes[i] @ self.sources_dense[selection[i]]).T
+                (amplitudes[i] @ self.sources[selection[i]].toarray()).T
                 / len(amplitudes[i])
                 for i in range(batch_size)
             ],
@@ -686,7 +689,7 @@ class SimulationGenerator:
             modes_batch = [self.config.correlation_mode] * self.config.batch_size
 
         while True:
-            leadfield = self._setup_leadfield()
+            leadfield = None if self.free_orientation else self._setup_leadfield()
 
             (
                 y_patches,
@@ -701,7 +704,25 @@ class SimulationGenerator:
             y, alphas = self._generate_background(self.config.batch_size, y_patches)
 
             # Vectorized leadfield projection
-            x = np.einsum("cd,bdt->bct", leadfield, y)
+            directions = None
+            if self.free_orientation:
+                directions = np.empty((len(y), self.n_dipoles, 3))
+                x = np.empty((len(y), self.n_chans, y.shape[-1]))
+                for i, sources in enumerate(y):
+                    projected, directions[i] = sample_oriented_gain(self.fwd, self.rng)
+                    if self.config.add_forward_error:
+                        projected = add_error(
+                            projected,
+                            self.config.forward_error,
+                            self.gradient,
+                            self.rng,
+                        )
+                    elif self.config.normalize_leadfield:
+                        norm = np.linalg.norm(projected, axis=0)
+                        projected /= np.where(norm > 0, norm, 1)
+                    x[i] = projected @ sources
+            else:
+                x = np.einsum("cd,bdt->bct", leadfield, y)
 
             x, noise_meta = self._apply_noise(
                 x, self.config.batch_size, noise_color_coeffs, modes_batch
@@ -725,6 +746,7 @@ class SimulationGenerator:
                 y=y,
                 info=info,
                 y_patches=y_patches if alphas is not None else None,
+                source_directions=directions,
             )
 
             for _ in range(self.config.batch_repetitions):

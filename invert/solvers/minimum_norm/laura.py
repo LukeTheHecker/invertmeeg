@@ -95,7 +95,9 @@ class SolverLAURA(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         _n_chans, n_dipoles = self.leadfield.shape
         n_orient = getattr(self, "_n_orient", 1)
         n_pos = n_dipoles // n_orient

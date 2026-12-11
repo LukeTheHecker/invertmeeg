@@ -10,6 +10,8 @@ from scipy.optimize import minimize
 from scipy.stats import rankdata
 from tqdm import tqdm
 
+from invert.util.source_adjacency import build_source_adjacency
+
 from ..base import BaseSolver, InverseOperator, SolverMeta
 
 logger = logging.getLogger(__name__)
@@ -98,7 +100,9 @@ class SolverCMEM(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         data = self.unpack_data_obj(mne_obj)
         data = wf.sensor_transform @ data
@@ -106,7 +110,7 @@ class SolverCMEM(BaseSolver):
         # Compute adjacency from forward model if not provided
         if adjacency is None:
             try:
-                adjacency = mne.spatial_src_adjacency(self.forward["src"], verbose=0)
+                adjacency = build_source_adjacency(self.forward["src"], verbose=0)
             except Exception:
                 adjacency = (
                     None  # triggers KMeans fallback in _data_driven_parcellation

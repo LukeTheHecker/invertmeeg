@@ -104,6 +104,8 @@ def plot_3d_glass_brain(
     rotated_pos = _rotate_points(all_pos_mm, az, el)
 
     # Extract data
+    if stc.data.ndim == 3:
+        stc = stc.magnitude()
     data = stc.data
     if data.ndim == 1:
         values = data

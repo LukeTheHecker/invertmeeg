@@ -49,92 +49,149 @@ def _get_fsaverage_dir(*, verbose=0) -> str:
 
 
 def create_forward_model(
-    sampling="ico3", info=None, fixed_ori=True, conductivity=None, n_jobs=1, verbose=0
+    sampling="ico3",
+    info=None,
+    fixed_ori=None,
+    conductivity=None,
+    n_jobs=1,
+    verbose=0,
+    *,
+    src="surface",
+    subject="fsaverage",
+    subjects_dir=None,
+    bem=None,
+    trans=None,
+    grid_mm=10.0,
+    volume_labels=None,
+    single_volume=False,
+    mindist=5.0,
+    add_interpolator=True,
 ):
-    """Create a forward model using the fsaverage template form freesurfer.
+    """Build a surface, MRI-linked volume, mixed, or head-coordinate grid forward.
 
-    Parameters:
-    ----------
-    sampling : str
-        the downsampling of the forward model.
-        Recommended are 'ico3' (small), 'ico4' (medium) or
-        'ico5' (large).
-    info : mne.Info
-        info instance which contains the desired
-        electrode names and positions.
-        This can be obtained e.g. from your processed mne.Raw.info,
-        mne.Epochs.info or mne.Evoked.info
-        If info is None the Info instance is created where
-        electrodes are chosen automatically from the easycap-M10
-        layout.
-    fixed_ori : bool
-        Whether orientation of dipoles shall be fixed (set to True)
-        or free (set to False).
-
-    Return
-    ------
-    fwd : mne.Forward
-        The forward model object
+    Pass an MNE SourceSpaces in `src` to reuse an existing grid. With the
+    default fsaverage template the packaged transform and BEM are used. An
+    individual MRI requires its sensor-to-MRI transform. With subject=None,
+    src="discrete" fits a spherical conductor to the supplied digitization,
+    or accepts a caller-supplied sphere. Grid spacing and mindist are in mm.
+    Cortical-only forwards default to fixed normals. Other spaces default to
+    three components. Set fixed_ori=False for loose, PCA or vector cortex.
     """
+    from pathlib import Path
 
-    # Fetch the template files for our forward model
-    fs_dir = _get_fsaverage_dir(verbose=verbose)
-    subjects_dir = os.path.dirname(fs_dir)
-
-    # The files live in:
-    subject = "fsaverage"
-    trans = os.path.join(fs_dir, "bem", "fsaverage-trans.fif")
-    src = os.path.join(fs_dir, "bem", "fsaverage-ico-5-src.fif")
-    if conductivity is None:
-        bem = os.path.join(fs_dir, "bem", "fsaverage-5120-5120-5120-bem-sol.fif")
-    else:
-        if "ico" not in sampling:
-            msg = f"sampling must be ico# but is {sampling}"
-            raise AttributeError(msg)
-        if not isinstance(conductivity, (tuple,)):
-            msg = f"conductivity must be None or a tuple of three conductivity values but is {conductivity}"
-            raise AttributeError(msg)
-
-        bem = mne.make_bem_model(
-            subject,
-            ico=int(sampling[-1]),
-            conductivity=conductivity,
-            subjects_dir=subjects_dir,
-            verbose=verbose,
-        )
-
-    # Create our own info object, see e.g.:
     if info is None:
         info = get_info()
-
-    # Create and save Source Model
-    src = mne.setup_source_space(
-        subject,
-        spacing=sampling,
-        surface="white",
-        subjects_dir=subjects_dir,
-        add_dist=False,
-        n_jobs=n_jobs,
-        verbose=verbose,
-    )
-
-    # Forward Model
+    if bem is not None and conductivity is not None:
+        raise ValueError("Supply either a conductor or its conductivity")
+    if subject is None:
+        if (
+            isinstance(src, mne.SourceSpaces)
+            and src.kind != "discrete"
+            and trans is None
+        ):
+            raise ValueError(
+                "Supply the head-to-MRI transform for the anatomical source space"
+            )
+        if isinstance(src, str) and src != "discrete":
+            raise ValueError("An MRI-linked source space requires subject anatomy")
+        if bem is None:
+            bem = mne.make_sphere_model(info=info, verbose=verbose)
+        if isinstance(src, str):
+            if (
+                not isinstance(bem, dict)
+                or not bem.get("is_sphere")
+                or not bem.get("layers")
+            ):
+                raise ValueError(
+                    "A discrete grid requires a layered sphere with an inner radius"
+                )
+            sphere = (*bem["r0"], bem["layers"][0]["rad"])
+            src = mne.setup_volume_source_space(
+                pos=grid_mm,
+                sphere=sphere,
+                mindist=mindist,
+                exclude=0.1,
+                verbose=verbose,
+            )
+    else:
+        if subject == "fsaverage" and subjects_dir is None:
+            subjects_dir = str(Path(_get_fsaverage_dir(verbose=verbose)).parent)
+        root = (
+            Path(mne.utils.get_subjects_dir(subjects_dir, raise_error=True)) / subject
+        )
+        if trans is None:
+            if subject != "fsaverage":
+                raise ValueError(
+                    "Supply the head-to-MRI transform for individual anatomy"
+                )
+            trans = root / "bem/fsaverage-trans.fif"
+        if bem is None:
+            if subject == "fsaverage" and conductivity is None:
+                bem = root / "bem/fsaverage-5120-5120-5120-bem-sol.fif"
+            else:
+                model = mne.make_bem_model(
+                    subject,
+                    ico=4,
+                    conductivity=conductivity or (0.3, 0.006, 0.3),
+                    subjects_dir=root.parent,
+                    verbose=verbose,
+                )
+                bem = mne.make_bem_solution(model, verbose=verbose)
+        if isinstance(src, str):
+            if src not in {"surface", "volume", "mixed"}:
+                raise ValueError(
+                    "src must be surface, volume, mixed or an MNE SourceSpaces"
+                )
+            if src == "mixed" and not volume_labels:
+                raise ValueError(
+                    "Specify volume_labels for a mixed cortical/subcortical model"
+                )
+            spaces = []
+            if src in {"surface", "mixed"}:
+                spaces.extend(
+                    mne.setup_source_space(
+                        subject,
+                        spacing=sampling,
+                        subjects_dir=root.parent,
+                        add_dist=False,
+                        n_jobs=n_jobs,
+                        verbose=verbose,
+                    )
+                )
+            if src in {"volume", "mixed"}:
+                spaces.extend(
+                    mne.setup_volume_source_space(
+                        subject,
+                        pos=grid_mm,
+                        bem=bem,
+                        subjects_dir=root.parent,
+                        mri="aseg.mgz" if volume_labels else "T1.mgz",
+                        volume_label=volume_labels,
+                        single_volume=single_volume,
+                        mindist=mindist,
+                        add_interpolator=add_interpolator,
+                        verbose=verbose,
+                    )
+                )
+            src = mne.SourceSpaces(spaces)
+    if not isinstance(src, mne.SourceSpaces):
+        raise TypeError("src must be a supported name or mne.SourceSpaces")
+    fixed = src.kind == "surface" if fixed_ori is None else fixed_ori
+    if fixed and src.kind != "surface":
+        raise ValueError("Fixed cortical normals require a surface source space")
     fwd = mne.make_forward_solution(
         info,
         trans=trans,
         src=src,
         bem=bem,
-        eeg=True,
-        mindist=5.0,
+        mindist=mindist,
         n_jobs=n_jobs,
         verbose=verbose,
     )
-    if fixed_ori:
-        # Fixed Orientations
+    if fixed:
         fwd = mne.convert_forward_solution(
             fwd, surf_ori=True, force_fixed=True, use_cps=True, verbose=verbose
         )
-
     return fwd
 
 

@@ -92,7 +92,9 @@ class SolverChimera(BaseSolver):
         noise_cov: mne.Covariance | None = None,
         **kwargs,
     ):
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         self.prepare_whitened_forward(noise_cov)
         self._noise_cov = noise_cov
         _ = self.unpack_data_obj(mne_obj)
@@ -122,7 +124,7 @@ class SolverChimera(BaseSolver):
         if is_single_focal:
             solver = SolverFlexESMV(
                 verbose=self.verbose,
-                orientation=self.orientation,
+                orientation="auto",
             )
             solver.make_inverse_operator(
                 self.forward, mne_obj, alpha="auto", noise_cov=self._noise_cov
@@ -131,7 +133,7 @@ class SolverChimera(BaseSolver):
 
         solver = SolverSignalSubspaceMatching(
             verbose=self.verbose,
-            orientation=self.orientation,
+            orientation="auto",
         )
         solver.make_inverse_operator(
             self.forward,

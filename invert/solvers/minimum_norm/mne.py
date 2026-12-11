@@ -39,12 +39,15 @@ class SolverMNE(BaseSolver):
     )
     SUPPORTS_VECTOR_ORIENTATION: bool = True
 
+    SUPPORTS_LOOSE_ORIENTATION = True
+
     def __init__(
         self,
         name="Minimum Norm Estimate",
         use_noise_whitener: bool = True,
         depth: float | None = None,
         depth_limit: float = 10.0,
+        loose: float | dict[str, float] | None = None,
         rank_tol: float = 1e-12,
         eps: float = 1e-15,
         **kwargs,
@@ -55,6 +58,11 @@ class SolverMNE(BaseSolver):
             raise ValueError("depth must be None or a finite value in [0, 1]")
         if not np.isfinite(depth_limit) or depth_limit < 1:
             raise ValueError("depth_limit must be finite and at least 1")
+        if loose is not None and kwargs.get("orientation", "loose") != "loose":
+            raise ValueError("A loose prior requires orientation='loose'")
+        if loose is not None:
+            kwargs["orientation"] = "loose"
+        self.loose = 0.2 if loose is None else loose
         self.depth = depth
         self.depth_limit = float(depth_limit)
         self.rank_tol = float(rank_tol)
@@ -92,7 +100,7 @@ class SolverMNE(BaseSolver):
         self : object returns itself for convenience
         """
         super().make_inverse_operator(
-            forward, *args, reference=None, alpha=alpha, **kwargs
+            forward, *args, reference=None, alpha=alpha, noise_cov=noise_cov, **kwargs
         )
         if noise_cov is not None:
             self.coerce_noise_cov(noise_cov)
@@ -130,6 +138,19 @@ class SolverMNE(BaseSolver):
             if maximum > 0:
                 relative = np.maximum(sensitivity / maximum, 1 / self.depth_limit**2)
                 prior_sqrt = np.repeat(relative ** (-self.depth / 2), n_orient)
+        if self.effective_orientation_ == "loose":
+            kinds = {"surf": "surface", "vol": "volume", "discrete": "discrete"}
+            setting = self.loose
+            if not isinstance(setting, dict) and any(
+                space["type"] == "surf" for space in self.forward["src"]
+            ):
+                setting = {
+                    kinds[space["type"]]: setting if space["type"] == "surf" else 1.0
+                    for space in self.forward["src"]
+                }
+            prior_sqrt *= np.sqrt(
+                mne.forward.compute_orient_prior(self.forward, setting, verbose=False)
+            )
         effective_gain = leadfield_sensor * prior_sqrt
 
         # Keep alpha scaling consistent with the actual leadfield used to build K.

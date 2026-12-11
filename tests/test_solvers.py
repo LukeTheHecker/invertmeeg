@@ -6,6 +6,7 @@ import pytest
 
 from invert import Solver
 from invert.config import all_solvers
+from invert.solver_registry import get_orientation_capabilities, iter_solver_specs
 
 # Solvers that need data passed to make_inverse_operator
 DATA_DEPENDENT_SOLVERS = {
@@ -51,39 +52,6 @@ KNOWN_MISSING = {
 
 # MUSIC-family solvers need a lower stop_crit for small test data
 MUSIC_SOLVERS = {"MUSIC", "RAP-MUSIC", "TRAP-MUSIC", "FLEX-MUSIC"}
-
-# Solvers that support orientation="free" (true vector/free orientation)
-# These are: solvers with SUPPORTS_VECTOR_ORIENTATION = True + all beamformers
-FREE_ORIENTATION_SOLVERS = {
-    # SUPPORTS_VECTOR_ORIENTATION = True (Backus-Gilbert excluded: free-ori bug)
-    "MNE",
-    "eLORETA",
-    "EPIFOCUS",
-    "LCMV",
-    # All beamformers (auto-detected via module path)
-    "Adapt-Flex-ESMV",
-    "DICS",
-    "Deblur-Flex-ESMV",
-    "ESMV",
-    "ESMV-MVPURE",
-    "Flex-ESMV",
-    "Flex-ESMV-MVPURE",
-    "HOCMCMV",
-    "HOCMV",
-    "IR-ESMV",
-    "LCMV-MVPURE",
-    "MCMV",
-    "MVAB",
-    "ReciPSIICOS",
-    "SAM",
-    "SMV",
-    "SSP-ESMV",
-    "SSP-IR-ESMV",
-    "Safe-Flex-ESMV",
-    "Sharp-Flex-ESMV",
-    "Unit-Noise-Gain",
-    "WNMV",
-}
 
 
 def _solver_ids():
@@ -187,7 +155,11 @@ def test_solver_pca_orientation_smoke(
 
 
 def _free_orientation_solver_ids():
-    return [s for s in _solver_ids() if s in FREE_ORIENTATION_SOLVERS]
+    return [
+        spec.solver_id
+        for spec in iter_solver_specs(include_internal=False)
+        if "free" in get_orientation_capabilities(spec.solver_id)["modes"]
+    ]
 
 
 @pytest.mark.parametrize("solver_name", _free_orientation_solver_ids())
@@ -198,7 +170,8 @@ def test_solver_free_orientation_smoke(
     n_dipoles = int(forward_model_free_surface["nsource"])
     n_time = simulated_evoked_free_surface.data.shape[1]
 
-    solver = Solver(solver_name, orientation="free")
+    options = {"wsize": 16, "tstep": 4} if solver_name == "tf-mxne" else {}
+    solver = Solver(solver_name, orientation="free", **options)
 
     extra_kwargs = dict(alpha=0.1, epochs=1, n=2, k=2)
     if solver_name in MUSIC_SOLVERS:

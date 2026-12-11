@@ -88,6 +88,8 @@ def plot_glass_brain(
     all_pos_mm = all_pos * 1e3
 
     # Select time point
+    if stc.data.ndim == 3:
+        stc = stc.magnitude()
     data = stc.data
     if data.ndim == 1:
         values = data

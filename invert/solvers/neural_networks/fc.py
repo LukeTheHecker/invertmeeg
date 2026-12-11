@@ -149,7 +149,12 @@ class SolverFC(BaseSolver):
         self : object returns itself for convenience
         """
         super().make_inverse_operator(
-            forward, *args, alpha=alpha, verbose=self.verbose, **kwargs
+            forward,
+            *args,
+            alpha=alpha,
+            verbose=self.verbose,
+            noise_cov=noise_cov,
+            **kwargs,
         )
         self.prepare_whitened_forward(noise_cov)
         n_channels, n_dipoles = self.leadfield.shape

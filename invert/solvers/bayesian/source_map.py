@@ -69,7 +69,9 @@ class SolverSourceMAP(BaseSolver):
         self : object returns itself for convenience
 
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         data = wf.sensor_transform @ self.unpack_data_obj(mne_obj)
         gain = wf.G_white

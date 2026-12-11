@@ -1,8 +1,9 @@
 from copy import deepcopy
 
-import mne
 import numpy as np
 from scipy.sparse.csgraph import laplacian
+
+from invert.util.source_adjacency import build_source_adjacency
 
 from ..util import calc_residual_variance
 
@@ -115,7 +116,7 @@ def stampc(
     ]
 
     # Compute Leadfield bases and corresponding neighbors
-    adjacency = mne.spatial_src_adjacency(forward["src"], verbose=0)
+    adjacency = build_source_adjacency(forward["src"], verbose=0)
     for _order in range(n_orders):
         laplace_operator = laplacian(adjacency)
 

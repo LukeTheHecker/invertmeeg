@@ -34,6 +34,8 @@ class SolverHOCMV(BaseBeamformer):
 
     """
 
+    SUPPORTS_VECTOR_ORIENTATION = True
+
     meta = SolverMeta(
         slug="hocmv",
         full_name="Higher-Order Covariance Minimum Variance",
@@ -102,11 +104,13 @@ class SolverHOCMV(BaseBeamformer):
             raise ValueError("order must be a positive integer")
         if weight_norm is None:
             weight_norm = self.formulation == "legacy"
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         data = self.unpack_data_obj(mne_obj)
 
-        norms = np.linalg.norm(wf.G_white, axis=0)
+        norms = self.gain_norms(wf.G_white)
         self.leadfield_norms_ = norms.copy()
         leadfield = np.divide(
             wf.G_white, norms, out=np.zeros_like(wf.G_white), where=norms > 0
@@ -138,6 +142,27 @@ class SolverHOCMV(BaseBeamformer):
         inverse_operators = []
         for cov_mat in cov_mats:
             C_inv = self.robust_inverse(cov_mat)
+            if self._n_orient == 3:
+                U = C_inv @ leadfield
+                powered = (
+                    np.linalg.matrix_power(
+                        C_inv / max(np.linalg.norm(C_inv, 2), np.finfo(float).tiny),
+                        order,
+                    )
+                    if weight_norm
+                    else np.linalg.matrix_power(C_inv, order)
+                )
+                if self.formulation == "reference":
+                    U = powered @ leadfield
+                W = self.block_filter(
+                    leadfield,
+                    U,
+                    powered @ leadfield,
+                    sqrt=self.formulation != "reference",
+                    noise_normalize=weight_norm,
+                )
+                inverse_operators.append(W.T @ wf.sensor_transform)
+                continue
             if self.formulation == "reference":
                 # A global scale cancels in the unit-gain quotient. Remove it
                 # before exponentiation to avoid unit-dependent overflow.

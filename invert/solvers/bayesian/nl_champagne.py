@@ -81,7 +81,9 @@ class SolverNLChampagne(BaseSolver):
         self : object returns itself for convenience
 
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         if noise_cov is not None:
             self.coerce_noise_cov(noise_cov)
         data = self.unpack_data_obj(mne_obj)

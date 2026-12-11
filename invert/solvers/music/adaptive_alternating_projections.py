@@ -108,7 +108,9 @@ class SolverAdaptiveAlternatingProjections(BaseSolver):
         ------
         self : object returns itself for convenience
         """
-        super().make_inverse_operator(forward, mne_obj, *args, alpha=alpha, **kwargs)
+        super().make_inverse_operator(
+            forward, mne_obj, *args, alpha=alpha, noise_cov=noise_cov, **kwargs
+        )
         wf = self.prepare_whitened_forward(noise_cov)
         self.is_prepared = False
 
@@ -415,17 +417,12 @@ class SolverAdaptiveAlternatingProjections(BaseSolver):
         """
         n_dipoles = self.leadfield.shape[1]
         I = np.identity(n_dipoles)
-        if self.adjacency_type == "spatial":
-            adjacency = build_source_adjacency(
-                self.forward["src"],
-                adjacency_type="spatial",
-                adjacency_distance=self.adjacency_distance,
-                verbose=0,
-            )
-        else:
-            adjacency = mne.spatial_dist_adjacency(
-                self.forward["src"], self.adjacency_distance, verbose=None
-            )
+        adjacency = build_source_adjacency(
+            self.forward["src"],
+            adjacency_type=self.adjacency_type,
+            adjacency_distance=self.adjacency_distance,
+            verbose=0,
+        )
 
         LL = laplacian(adjacency)
         self.leadfields = [

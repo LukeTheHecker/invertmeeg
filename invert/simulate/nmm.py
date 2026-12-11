@@ -30,6 +30,7 @@ from scipy.signal import resample
 
 from .batch import SimulationBatch
 from .noise import apply_sensor_noise_single
+from .spatial import sample_oriented_gain
 
 
 def _sigmoid(v, e0=2.5, v0=6.0, r=0.56):
@@ -343,7 +344,9 @@ class NMMSimulator:
 
         self.fwd = fwd
         self.leadfield = deepcopy(fwd["sol"]["data"])
-        self.n_chans, self.n_dipoles = self.leadfield.shape
+        self.n_chans = self.leadfield.shape[0]
+        self.n_dipoles = int(fwd["nsource"])
+        self.free_orientation = self.leadfield.shape[1] == 3 * self.n_dipoles
         self.batch_size = batch_size
         self.duration_s = duration_s
         self.sfreq = sfreq
@@ -480,6 +483,9 @@ class NMMSimulator:
         bs = self.batch_size
 
         while True:
+            directions = (
+                np.empty((bs, self.n_dipoles, 3)) if self.free_orientation else None
+            )
             x_batch = np.empty((bs, self.n_chans, n_out))
             y_batch = np.empty((bs, self.n_dipoles, n_out))
 
@@ -531,7 +537,10 @@ class NMMSimulator:
                     centers.append(seed)
                     patch_verts.append(verts)
 
-                x_clean = self.leadfield @ y
+                gain = self.leadfield
+                if directions is not None:
+                    gain, directions[b] = sample_oriented_gain(self.fwd, self.rng)
+                x_clean = gain @ y
 
                 result = apply_sensor_noise_single(
                     x_clean,
@@ -591,4 +600,5 @@ class NMMSimulator:
                 x=x_batch,
                 y=y_batch,
                 info=pd.DataFrame(info_dict),
+                source_directions=directions,
             )

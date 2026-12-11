@@ -1,5 +1,5 @@
 import numpy as np
-from scipy.sparse import csr_matrix, vstack
+from scipy.sparse import csr_matrix, eye, vstack
 from scipy.sparse.csgraph import laplacian
 
 from ..util import build_source_adjacency
@@ -30,6 +30,7 @@ def build_spatial_basis(
     max_order,
     diffusion_smoothing=True,
     diffusion_parameter=0.1,
+    return_dense=True,
 ):
     """Build multi-order spatial basis from adjacency matrix.
 
@@ -58,14 +59,16 @@ def build_spatial_basis(
         The gradient/smoothing operator.
     """
     if diffusion_smoothing:
-        gradient = np.identity(n_dipoles) - diffusion_parameter * laplacian(adjacency)
+        gradient = eye(n_dipoles, format="csr") - diffusion_parameter * laplacian(
+            adjacency
+        )
     else:
         gradient = abs(laplacian(adjacency))
 
     gradient = csr_matrix(gradient)
 
     # Build multi-order source basis using iterative sparse multiplication
-    last_block = csr_matrix(np.identity(n_dipoles))
+    last_block = csr_matrix(eye(n_dipoles, format="csr"))
     blocks = [last_block]
 
     for _i in range(1, max_order):
@@ -78,7 +81,18 @@ def build_spatial_basis(
 
         blocks.append(last_block)
 
-    sources = vstack(blocks[min_order:])
-    sources_dense = sources.toarray()
+    sources = vstack(blocks[min_order:], format="csr")
+    sources_dense = sources.toarray() if return_dense else None
 
     return sources, sources_dense, gradient
+
+
+def sample_oriented_gain(forward, rng):
+    """Sample an isotropic physical direction per site and express it in the local basis."""
+    n = forward["nsource"]
+    directions = rng.normal(size=(n, 3))
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    basis = forward["source_nn"].reshape(n, 3, 3)
+    components = np.einsum("nij,nj->ni", basis, directions)
+    blocks = forward["sol"]["data"].reshape(-1, n, 3)
+    return np.einsum("cni,ni->cn", blocks, components), directions
